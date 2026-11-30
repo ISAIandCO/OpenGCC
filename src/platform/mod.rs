@@ -26,6 +26,7 @@ use crate::model::{Curve, FanPoint, Hotkey, PowerProfile, TEMPERATURES, curve_le
 use firmware::{Command, Mode, Reply, Telemetry};
 
 const CLASS: PCWSTR = w!("OpenGCC.ControlPanel");
+const INSTANCE_MUTEX: PCWSTR = w!("Local\\OpenGCC.ControlPanel");
 const WM_WORK: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_ACPI_KEY: u32 = WM_APP + 3;
@@ -1402,9 +1403,17 @@ impl App {
 
 pub fn run() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [argument, parent] = args.as_slice()
+        && argument == "--watch-cooling"
+    {
+        if let Some(pid) = parent.to_str().and_then(|v| v.parse::<u32>().ok()) {
+            firmware::watch_cooling(pid);
+        }
+        return;
+    }
     let smoke = args.iter().any(|arg| arg == "--smoke-test");
     let tray = args.iter().any(|arg| arg == "--tray") && !smoke;
-    let mutex = unsafe { CreateMutexW(null(), 0, w!("Local\\OpenGCC.ControlPanel")) };
+    let mutex = unsafe { CreateMutexW(null(), 0, INSTANCE_MUTEX) };
     let last_error = unsafe { GetLastError() };
     if mutex.is_null() {
         std::process::exit(1);

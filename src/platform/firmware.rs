@@ -1,15 +1,22 @@
 use serde::Deserialize;
 use std::io;
+use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::ptr::null;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, HWND, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError,
+    HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use wmi::{IWbemClassWrapper, Variant, WMIConnection};
 
-use super::{WM_WORK, power, settings};
+use super::{INSTANCE_MUTEX, WM_WORK, power, settings};
 use crate::model::{Curve, FanPoint, MAX_DUTY, POINTS, curve_len, exact_model, safe_curve};
 
 const GET: &str = "GB_WMIACPI_Get";
@@ -539,15 +546,100 @@ pub enum Reply {
     Quit,
 }
 
+fn ensure_watcher(watcher: &mut Option<Child>) -> io::Result<()> {
+    if let Some(child) = watcher.as_mut()
+        && child.try_wait()?.is_none()
+    {
+        return Ok(());
+    }
+    let child = ProcessCommand::new(std::env::current_exe()?)
+        .args(["--watch-cooling", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    *watcher = Some(child);
+    Ok(())
+}
+
+pub fn watch_cooling(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let parent = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if parent.is_null() {
+        // The parent can exit before the child starts. In that case the recovery marker
+        // and the instance mutex still decide whether the child may restore cooling.
+        if unsafe { GetLastError() } != ERROR_INVALID_PARAMETER {
+            return;
+        }
+    } else {
+        let mut path = vec![0u16; 32768];
+        let mut length = path.len() as u32;
+        let result =
+            unsafe { QueryFullProcessImageNameW(parent, 0, path.as_mut_ptr(), &mut length) };
+        let matched = result != 0
+            && std::env::current_exe().ok().is_some_and(|own| {
+                use std::os::windows::ffi::OsStrExt;
+                own.as_os_str()
+                    .encode_wide()
+                    .eq(path[..length as usize].iter().copied())
+            });
+        let exited = matched && unsafe { WaitForSingleObject(parent, INFINITE) } == WAIT_OBJECT_0;
+        unsafe { CloseHandle(parent) };
+        if !exited {
+            return;
+        }
+    }
+    if settings::read_num("FanRestorePending") != Some(1) {
+        return;
+    }
+    let mutex = unsafe { CreateMutexW(null(), 0, INSTANCE_MUTEX) };
+    let error = unsafe { GetLastError() };
+    if mutex.is_null() {
+        return;
+    }
+    if error != ERROR_ALREADY_EXISTS
+        && let Ok(machine) = machine()
+        && exact_model(&machine.manufacturer, &machine.model)
+        && let Ok(firmware) = Firmware::connect()
+    {
+        let _ = firmware.restore_owned();
+    }
+    unsafe { CloseHandle(mutex) };
+}
+
+fn machine() -> Result<Machine> {
+    let wmi = WMIConnection::new()?;
+    let records: Vec<Machine> = wmi.query()?;
+    let [machine] = records
+        .try_into()
+        .map_err(|_| io::Error::other("Missing system model"))?;
+    Ok(machine)
+}
+
 pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
     let window = window as usize;
     let (to_worker, commands) = mpsc::channel();
     let (to_ui, replies) = mpsc::channel();
     thread::spawn(move || {
         let mut firmware: Option<Firmware> = None;
+        let mut watcher: Option<Child> = None;
         for command in commands {
             let quit = matches!(command, Command::Quit);
-            let result = handle(command, &mut firmware);
+            let result = handle(command, &mut firmware, &mut watcher);
+            if settings::read_num("FanRestorePending") != Some(1)
+                && let Some(mut child) = watcher.take()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             let reply = result.unwrap_or_else(|e| Reply::Error(e.to_string()));
             if to_ui.send(reply).is_err() {
                 break;
@@ -562,13 +654,14 @@ pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
     (to_worker, replies)
 }
 
-fn handle(command: Command, firmware: &mut Option<Firmware>) -> Result<Reply> {
+fn handle(
+    command: Command,
+    firmware: &mut Option<Firmware>,
+    watcher: &mut Option<Child>,
+) -> Result<Reply> {
     if matches!(command, Command::Probe) {
         let wmi = WMIConnection::new()?;
-        let data: Vec<Machine> = wmi.query()?;
-        let [machine] = data.as_slice() else {
-            return Err(io::Error::other("Missing system model").into());
-        };
+        let machine = machine()?;
         let versions: Vec<Bios> = wmi.raw_query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")?;
         let bios = versions.first().map(|b| b.version.as_str()).unwrap_or("?");
         let target = exact_model(&machine.manufacturer, &machine.model);
@@ -604,6 +697,10 @@ fn handle(command: Command, firmware: &mut Option<Firmware>) -> Result<Reply> {
         Command::Sample => return Ok(Reply::Telemetry(f.telemetry())),
         Command::Curve => return Ok(Reply::Curve(f.read_curve()?)),
         Command::Fan(mode, curve) => {
+            if mode != Mode::Normal {
+                f.authorize()?;
+                ensure_watcher(watcher)?;
+            }
             f.change_fan(mode, curve)?;
             if let Some(curve) = curve {
                 let bytes: Vec<_> = curve
@@ -614,6 +711,8 @@ fn handle(command: Command, firmware: &mut Option<Firmware>) -> Result<Reply> {
             }
         }
         Command::FanKey => {
+            f.authorize()?;
+            ensure_watcher(watcher)?;
             f.toggle_max()?;
             return Ok(Reply::FanKey(f.fan_state()?.mode()));
         }
