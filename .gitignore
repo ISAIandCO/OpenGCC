@@ -1,0 +1,9 @@
+/target/
+/dist/
+/vendor/
+*.exe
+*.dll
+*.sys
+*.cat
+*.msi
+*.zip

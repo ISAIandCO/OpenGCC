@@ -1,0 +1,328 @@
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PowerProfile {
+    pub ac_cpu_max: u32,
+    pub dc_cpu_max: u32,
+    pub ac_epp: u32,
+    pub dc_epp: u32,
+}
+
+impl PowerProfile {
+    pub const PRESETS: [Self; 3] = [
+        Self {
+            ac_cpu_max: 100,
+            dc_cpu_max: 100,
+            ac_epp: 40,
+            dc_epp: 70,
+        },
+        Self {
+            ac_cpu_max: 100,
+            dc_cpu_max: 100,
+            ac_epp: 10,
+            dc_epp: 45,
+        },
+        Self {
+            ac_cpu_max: 99,
+            dc_cpu_max: 85,
+            ac_epp: 75,
+            dc_epp: 90,
+        },
+    ];
+
+    pub fn from_values(values: [u32; 4]) -> Option<Self> {
+        let [ac_cpu_max, dc_cpu_max, ac_epp, dc_epp] = values;
+        if !(50..=100).contains(&ac_cpu_max)
+            || !(50..=100).contains(&dc_cpu_max)
+            || ac_epp > 100
+            || dc_epp > 100
+        {
+            return None;
+        }
+        Some(Self {
+            ac_cpu_max,
+            dc_cpu_max,
+            ac_epp,
+            dc_epp,
+        })
+    }
+
+    pub const fn values(self) -> [u32; 4] {
+        [self.ac_cpu_max, self.dc_cpu_max, self.ac_epp, self.dc_epp]
+    }
+}
+
+pub const TEMPERATURES: [u32; 5] = [5800, 6000, 6500, 6800, 0];
+
+/// Approximate relative channel gains around the neutral 6500 K reference.
+pub fn white_point(kelvin: u32) -> Option<[f64; 3]> {
+    if !(5500..=7500).contains(&kelvin) {
+        return None;
+    }
+    fn channels(t: f64) -> [f64; 3] {
+        let red = if t <= 66.0 {
+            255.0
+        } else {
+            329.698_727_446 * (t - 60.0).powf(-0.133_204_759_2)
+        };
+        let green = if t <= 66.0 {
+            99.470_802_586_1 * t.ln() - 161.119_568_166_1
+        } else {
+            288.122_169_528_3 * (t - 60.0).powf(-0.075_514_849_2)
+        };
+        let blue = if t >= 66.0 {
+            255.0
+        } else {
+            138.517_731_223_1 * (t - 10.0).ln() - 305.044_792_730_7
+        };
+        [red.min(255.0), green.min(255.0), blue.min(255.0)]
+    }
+
+    let current = channels(f64::from(kelvin) / 100.0);
+    let neutral = channels(65.0);
+    let relative = std::array::from_fn::<_, 3, _>(|i| current[i] / neutral[i]);
+    let peak = relative.into_iter().fold(1.0_f64, f64::max);
+    Some(relative.map(|gain| gain / peak))
+}
+
+/// Three big-endian, 256-entry, 16-bit VCGT lookup tables.
+pub fn read_vcgt(profile: &[u8]) -> Option<[[u16; 256]; 3]> {
+    fn word(bytes: &[u8], offset: usize) -> Option<usize> {
+        Some(u32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?) as usize)
+    }
+
+    if profile.len() > 5_000_000
+        || profile.get(36..40)? != b"acsp"
+        || profile.get(12..20)? != b"mntrRGB "
+    {
+        return None;
+    }
+    let count = word(profile, 128)?;
+    if count > 128 {
+        return None;
+    }
+    let entries = profile.get(132..132 + 12 * count)?;
+    let tag = entries
+        .chunks_exact(12)
+        .find(|entry| &entry[..4] == b"vcgt")?;
+    let offset = word(tag, 4)?;
+    let length = word(tag, 8)?;
+    let table = profile.get(offset..offset.checked_add(length)?)?;
+    if table.len() != 1554 || &table[..18] != b"vcgt\0\0\0\0\0\0\0\0\0\x03\x01\0\0\x02" {
+        return None;
+    }
+    let ramp = std::array::from_fn(|channel| {
+        std::array::from_fn(|index| {
+            let position = 18 + 2 * (channel * 256 + index);
+            u16::from_be_bytes([table[position], table[position + 1]])
+        })
+    });
+    ramp.iter()
+        .all(|channel| {
+            channel[0] <= 8192
+                && channel[255] >= 32768
+                && channel.windows(2).all(|pair| pair[0] <= pair[1])
+        })
+        .then_some(ramp)
+}
+
+pub const POINTS: usize = 15;
+pub const MAX_DUTY: u8 = 229;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FanPoint {
+    pub temperature: u8,
+    pub duty: u8,
+}
+pub type Curve = [FanPoint; POINTS];
+
+pub fn curve_len(curve: &Curve) -> Option<usize> {
+    let len = curve
+        .iter()
+        .position(|p| *p == FanPoint::default())
+        .unwrap_or(POINTS);
+    if len < 2 || curve[len..].iter().any(|p| *p != FanPoint::default()) {
+        return None;
+    }
+    let points = &curve[..len];
+    if points
+        .iter()
+        .any(|p| !(20..=100).contains(&p.temperature) || p.duty > MAX_DUTY)
+        || points.windows(2).any(|p| {
+            p[0].temperature > p[1].temperature
+                || p[0].duty > p[1].duty
+                || (p[0].temperature == p[1].temperature && p[0] != p[1])
+        })
+    {
+        return None;
+    }
+    Some(len)
+}
+
+pub fn safe_curve(before: &Curve, after: &Curve) -> bool {
+    let Some(len) = curve_len(before) else {
+        return false;
+    };
+    if curve_len(after) != Some(len) {
+        return false;
+    }
+    let point = after[..len]
+        .iter()
+        .find(|p| p.temperature <= 85 && p.duty == MAX_DUTY);
+    point.is_some()
+        && before[..len]
+            .iter()
+            .zip(after)
+            .all(|(old, new)| new.temperature <= old.temperature && new.duty >= old.duty)
+}
+
+pub fn exact_model(manufacturer: &str, model: &str) -> bool {
+    let manufacturer = manufacturer.trim().to_ascii_uppercase();
+    let model = model
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    matches!(
+        manufacturer.as_str(),
+        "GIGABYTE" | "GIGABYTE TECHNOLOGY CO., LTD."
+    ) && model == "AORUS 5 SE4"
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hotkey {
+    Fan,
+    Display,
+    Ai,
+    Wifi,
+    BrightnessDown,
+    BrightnessUp,
+    Touchpad,
+    KeyboardLight,
+}
+
+pub fn hid_action(report: &[u8]) -> Option<Hotkey> {
+    match report {
+        [4, 0, 0, 0x84] => Some(Hotkey::Fan),
+        [4, 0, 0, 0x80] => Some(Hotkey::Display),
+        [4, 0, 0, 0x88] => Some(Hotkey::Ai),
+        [4, 0, 0, 0x7c] => Some(Hotkey::Wifi),
+        [4, 0, 0, 0x7d] => Some(Hotkey::BrightnessDown),
+        [4, 0, 0, 0x7e] => Some(Hotkey::BrightnessUp),
+        [4, 0, 0, 0x81] => Some(Hotkey::Touchpad),
+        [4, 1, _, _] | [4, 4, 2, 0] | [4, 4, 2, 1] | [4, 4, 2, 2] => Some(Hotkey::KeyboardLight),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn processor_ranges_are_bounded_on_both_power_sources() {
+        for profile in PowerProfile::PRESETS {
+            assert_eq!(PowerProfile::from_values(profile.values()), Some(profile));
+        }
+        for values in [
+            [49, 100, 0, 0],
+            [100, 101, 0, 0],
+            [100, 100, 101, 0],
+            [100, 100, 0, 101],
+        ] {
+            assert_eq!(PowerProfile::from_values(values), None);
+        }
+    }
+
+    #[test]
+    fn color_control_does_not_amplify_the_reference_ramp() {
+        assert_eq!(white_point(6500), Some([1.0; 3]));
+        assert!(white_point(TEMPERATURES[0]).unwrap()[2] < 1.0);
+        assert!(white_point(TEMPERATURES[3]).unwrap()[0] < 1.0);
+        for kelvin in 5500..=7500 {
+            assert!(
+                white_point(kelvin)
+                    .unwrap()
+                    .iter()
+                    .all(|gain| (0.8..=1.0).contains(gain))
+            );
+        }
+        assert!(white_point(0).is_none());
+    }
+
+    #[test]
+    fn exact_target_and_vendor_packets_exclude_neighbor_models_and_other_input() {
+        assert!(exact_model(
+            "GIGABYTE Technology Co., Ltd.",
+            " AORUS  5 SE4 "
+        ));
+        assert!(!exact_model("GIGABYTE", "AORUS 15 SE4"));
+        assert!(!exact_model("GIGABYTE", "AORUS 5 SE5"));
+        assert!(!exact_model("Other", "AORUS 5 SE4"));
+        for (code, key) in [
+            (0x84, Hotkey::Fan),
+            (0x80, Hotkey::Display),
+            (0x88, Hotkey::Ai),
+            (0x7c, Hotkey::Wifi),
+            (0x7d, Hotkey::BrightnessDown),
+            (0x7e, Hotkey::BrightnessUp),
+            (0x81, Hotkey::Touchpad),
+        ] {
+            assert_eq!(hid_action(&[4, 0, 0, code]), Some(key));
+            assert_eq!(hid_action(&[0, 0, 0, code]), None);
+        }
+        assert_eq!(hid_action(&[4, 1, 0, 0]), Some(Hotkey::KeyboardLight));
+    }
+
+    #[test]
+    fn fan_curve_preserves_slot_count_and_increases_cooling() {
+        let mut current = Curve::default();
+        current[0] = FanPoint {
+            temperature: 35,
+            duty: 60,
+        };
+        current[1] = FanPoint {
+            temperature: 60,
+            duty: 135,
+        };
+        current[2] = FanPoint {
+            temperature: 90,
+            duty: 229,
+        };
+        let mut safer = current;
+        safer[1].duty = 160;
+        safer[2].temperature = 83;
+        assert!(safe_curve(&current, &safer));
+        assert!(!safe_curve(&current, &current));
+        safer[1].duty = 100;
+        assert!(!safe_curve(&current, &safer));
+        safer[1].duty = 160;
+        safer[3] = FanPoint {
+            temperature: 90,
+            duty: 229,
+        };
+        assert!(!safe_curve(&current, &safer));
+        safer[1] = FanPoint {
+            temperature: 30,
+            duty: 160,
+        };
+        assert!(!safe_curve(&current, &safer));
+    }
+
+    #[test]
+    fn vcgt_parser_checks_layout_endianness_and_bounds() {
+        let mut icc = vec![0u8; 144 + 1554];
+        icc[12..20].copy_from_slice(b"mntrRGB ");
+        icc[36..40].copy_from_slice(b"acsp");
+        icc[128..132].copy_from_slice(&1u32.to_be_bytes());
+        icc[132..136].copy_from_slice(b"vcgt");
+        icc[136..140].copy_from_slice(&144u32.to_be_bytes());
+        icc[140..144].copy_from_slice(&1554u32.to_be_bytes());
+        icc[144..162].copy_from_slice(b"vcgt\0\0\0\0\0\0\0\0\0\x03\x01\0\0\x02");
+        for (i, sample) in icc[162..].chunks_exact_mut(2).enumerate() {
+            sample.copy_from_slice(&((i % 256) as u16 * 257).to_be_bytes());
+        }
+        assert_eq!(read_vcgt(&icc).unwrap()[2][255], 65535);
+        assert!(read_vcgt(&icc[..icc.len() - 1]).is_none());
+        icc[136..140].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(read_vcgt(&icc).is_none());
+    }
+}

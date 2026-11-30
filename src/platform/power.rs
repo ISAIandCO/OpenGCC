@@ -1,0 +1,162 @@
+use std::io;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, LocalFree};
+use windows_sys::Win32::System::Power::*;
+use windows_sys::core::GUID;
+
+use super::{check, settings, wide};
+use crate::model::PowerProfile;
+
+pub const AC_DC_SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+pub const PLAN_CHANGED: GUID = GUID::from_u128(0x31f9f286_5084_42fe_b720_2b0264993763);
+const CPU_GROUP: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
+const CPU_MAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
+const CPU_EPP: GUID = GUID::from_u128(0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863);
+const BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+const MANAGED: [GUID; 2] = [
+    GUID::from_u128(0x59dd82fd_601a_43e7_a11c_d9bd37aef1cd),
+    GUID::from_u128(0x6251b1b8_611c_4aeb_94ac_44c2f68b563b),
+];
+
+fn bytes(guid: GUID) -> [u8; 16] {
+    let mut result = [0; 16];
+    result[0..4].copy_from_slice(&guid.data1.to_le_bytes());
+    result[4..6].copy_from_slice(&guid.data2.to_le_bytes());
+    result[6..8].copy_from_slice(&guid.data3.to_le_bytes());
+    result[8..].copy_from_slice(&guid.data4);
+    result
+}
+
+fn from_bytes(data: [u8; 16]) -> GUID {
+    GUID {
+        data1: u32::from_le_bytes(data[0..4].try_into().unwrap()),
+        data2: u16::from_le_bytes(data[4..6].try_into().unwrap()),
+        data3: u16::from_le_bytes(data[6..8].try_into().unwrap()),
+        data4: data[8..].try_into().unwrap(),
+    }
+}
+
+fn is_managed(guid: GUID) -> bool {
+    MANAGED.iter().any(|id| bytes(*id) == bytes(guid))
+}
+
+fn active() -> io::Result<GUID> {
+    let mut result = null_mut();
+    check(unsafe { PowerGetActiveScheme(null_mut(), &mut result) })?;
+    if result.is_null() {
+        return Err(io::Error::other("PowerGetActiveScheme returned no GUID"));
+    }
+    let guid = unsafe { *result };
+    unsafe { LocalFree(result.cast()) };
+    Ok(guid)
+}
+
+pub fn active_name() -> io::Result<String> {
+    let guid = active()?;
+    let mut name = [0u16; 256];
+    let mut size = size_of_val(&name) as u32;
+    check(unsafe {
+        PowerReadFriendlyName(
+            null_mut(),
+            &guid,
+            null(),
+            null(),
+            name.as_mut_ptr().cast(),
+            &mut size,
+        )
+    })?;
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Ok(String::from_utf16_lossy(&name[..end]))
+}
+
+fn previous() -> GUID {
+    settings::read_bytes("PreviousPlan")
+        .map(from_bytes)
+        .filter(|guid| !is_managed(*guid))
+        .unwrap_or(BALANCED)
+}
+
+fn delete(guid: &GUID) -> io::Result<()> {
+    let status = unsafe { PowerDeleteScheme(null_mut(), guid) };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND) {
+        Ok(())
+    } else {
+        check(status)
+    }
+}
+
+pub fn apply(profile: PowerProfile) -> io::Result<()> {
+    let old = active()?;
+    let previously_managed = is_managed(old);
+    if !previously_managed {
+        settings::write_bytes("PreviousPlan", &bytes(old))?;
+    }
+    let mut new = if bytes(old) == bytes(MANAGED[0]) {
+        MANAGED[1]
+    } else {
+        MANAGED[0]
+    };
+    delete(&new)?;
+    let base = if previously_managed { previous() } else { old };
+    let mut destination = &mut new as *mut GUID;
+    let status = unsafe { PowerDuplicateScheme(null_mut(), &base, &mut destination) };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND) && previously_managed {
+        check(unsafe { PowerDuplicateScheme(null_mut(), &BALANCED, &mut destination) })?;
+    } else {
+        check(status)?;
+    }
+
+    let result = (|| {
+        let name = wide("OpenGCC");
+        check(unsafe {
+            PowerWriteFriendlyName(
+                null_mut(),
+                &new,
+                null(),
+                null(),
+                name.as_ptr().cast(),
+                (name.len() * 2) as u32,
+            )
+        })?;
+        for (setting, ac, dc) in [
+            (CPU_MAX, profile.ac_cpu_max, profile.dc_cpu_max),
+            (CPU_EPP, profile.ac_epp, profile.dc_epp),
+        ] {
+            check(unsafe { PowerWriteACValueIndex(null_mut(), &new, &CPU_GROUP, &setting, ac) })?;
+            check(unsafe { PowerWriteDCValueIndex(null_mut(), &new, &CPU_GROUP, &setting, dc) })?;
+        }
+        check(unsafe { PowerSetActiveScheme(null_mut(), &new) })
+    })();
+    if result.is_err() {
+        let _ = delete(&new);
+    } else if previously_managed {
+        let _ = delete(&old);
+    }
+    result
+}
+
+pub fn restore() -> io::Result<()> {
+    if is_managed(active()?) {
+        let status = unsafe { PowerSetActiveScheme(null_mut(), &previous()) };
+        if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND) {
+            check(unsafe { PowerSetActiveScheme(null_mut(), &BALANCED) })?;
+        } else {
+            check(status)?;
+        }
+    }
+    for guid in &MANAGED {
+        delete(guid)?;
+    }
+    Ok(())
+}
+
+pub fn supply() -> Option<(u8, Option<u8>)> {
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return None;
+    }
+    Some((
+        status.ACLineStatus,
+        (status.BatteryLifePercent <= 100).then_some(status.BatteryLifePercent),
+    ))
+}

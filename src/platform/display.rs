@@ -1,0 +1,277 @@
+use std::io;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Devices::Display::*;
+use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
+
+use super::check;
+use crate::model::{TEMPERATURES, read_vcgt, white_point};
+
+type Ramp = [[u16; 256]; 3];
+
+struct Panel {
+    source: [u16; 32],
+    path: String,
+    id: String,
+}
+
+fn internal_panel() -> io::Result<Panel> {
+    let (mut path_count, mut mode_count) = (0, 0);
+    let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+    let mut queried = false;
+    for _ in 0..3 {
+        unsafe {
+            check(GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                &mut mode_count,
+            ))?;
+            paths.resize(path_count as usize, std::mem::zeroed());
+            let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
+                vec![std::mem::zeroed(); mode_count as usize];
+            let result = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                null_mut(),
+            );
+            if result == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            check(result)?;
+        }
+        paths.truncate(path_count as usize);
+        queried = true;
+        break;
+    }
+    if !queried {
+        return Err(io::Error::other("Display topology is changing"));
+    }
+
+    let path = paths
+        .iter()
+        .find(|p| {
+            matches!(
+                p.targetInfo.outputTechnology,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+            )
+        })
+        .ok_or_else(|| io::Error::other("No active internal display"))?;
+    let same_source = |other: &&DISPLAYCONFIG_PATH_INFO| {
+        let a = other.sourceInfo.adapterId;
+        let b = path.sourceInfo.adapterId;
+        a.HighPart == b.HighPart
+            && a.LowPart == b.LowPart
+            && other.sourceInfo.id == path.sourceInfo.id
+    };
+    if paths.iter().filter(same_source).count() != 1 {
+        return Err(io::Error::other(
+            "Internal display shares its output with a cloned screen",
+        ));
+    }
+
+    let mut advanced: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO = unsafe { std::mem::zeroed() };
+    advanced.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+        size: size_of_val(&advanced) as u32,
+        adapterId: path.targetInfo.adapterId,
+        id: path.targetInfo.id,
+    };
+    check(unsafe { DisplayConfigGetDeviceInfo(&mut advanced.header) } as u32)?;
+    if unsafe { advanced.Anonymous.value } & 2 != 0 {
+        return Err(io::Error::other("Advanced Color / HDR is active"));
+    }
+
+    let mut source: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { std::mem::zeroed() };
+    source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        size: size_of_val(&source) as u32,
+        adapterId: path.sourceInfo.adapterId,
+        id: path.sourceInfo.id,
+    };
+    check(unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } as u32)?;
+    let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { std::mem::zeroed() };
+    target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        size: size_of_val(&target) as u32,
+        adapterId: path.targetInfo.adapterId,
+        id: path.targetInfo.id,
+    };
+    check(unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } as u32)?;
+    let n = target
+        .monitorDevicePath
+        .iter()
+        .position(|&x| x == 0)
+        .unwrap_or(target.monitorDevicePath.len());
+    let device_path = String::from_utf16_lossy(&target.monitorDevicePath[..n]).to_ascii_uppercase();
+    let id = device_path
+        .split('#')
+        .nth(1)
+        .filter(|s| {
+            s.len() == 7
+                && s.as_bytes()[..3].iter().all(u8::is_ascii_uppercase)
+                && s.as_bytes()[3..].iter().all(u8::is_ascii_hexdigit)
+        })
+        .ok_or_else(|| io::Error::other("Internal display has no usable EDID model ID"))?;
+    Ok(Panel {
+        source: source.viewGdiDeviceName,
+        id: id.into(),
+        path: device_path,
+    })
+}
+
+struct Dc(HDC);
+impl Dc {
+    fn open(panel: &Panel) -> io::Result<Self> {
+        let dc = unsafe {
+            CreateDCW(
+                windows_sys::w!("DISPLAY"),
+                panel.source.as_ptr(),
+                null(),
+                null(),
+            )
+        };
+        if dc.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(dc))
+        }
+    }
+
+    fn read(&self) -> io::Result<Ramp> {
+        let mut ramp = [[0u16; 256]; 3];
+        if unsafe { GetDeviceGammaRamp(self.0, ramp.as_mut_ptr().cast()) } == 0 {
+            return Err(io::Error::other(
+                "Display driver does not expose a readable SDR gamma ramp",
+            ));
+        }
+        Ok(ramp)
+    }
+
+    fn write(&self, desired: &Ramp) -> io::Result<Ramp> {
+        let mut ramp = *desired;
+        if unsafe { SetDeviceGammaRamp(self.0, ramp.as_mut_ptr().cast()) } == 0 {
+            return Err(io::Error::other(
+                "Display driver rejected the SDR gamma ramp",
+            ));
+        }
+        let actual = self.read()?;
+        if actual
+            .iter()
+            .flatten()
+            .zip(desired.iter().flatten())
+            .any(|(actual, target)| actual.abs_diff(*target) > 511)
+        {
+            return Err(io::Error::other(
+                "Display driver did not apply the requested SDR gamma ramp",
+            ));
+        }
+        Ok(actual)
+    }
+}
+impl Drop for Dc {
+    fn drop(&mut self) {
+        unsafe { DeleteDC(self.0) };
+    }
+}
+
+struct Calibration {
+    path: String,
+    original: Ramp,
+    applied: Ramp,
+    expected: Ramp,
+}
+
+#[derive(Default)]
+pub struct Display {
+    saved: Option<Calibration>,
+}
+
+impl Display {
+    pub fn apply(&mut self, temperature: u32) -> io::Result<bool> {
+        let panel = internal_panel()?;
+        let dc = Dc::open(&panel)?;
+        let current = dc.read()?;
+        let original = match &self.saved {
+            Some(saved) if saved.path == panel.path && current == saved.applied => saved.original,
+            _ => current,
+        };
+        let gain =
+            white_point(temperature).ok_or_else(|| io::Error::other("Expected 5500–7500 K"))?;
+        let path = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| {
+                p.join("OpenGCC")
+                    .join("color")
+                    .join(&panel.id)
+                    .join(format!("D{temperature}.icm"))
+            });
+        let oem = if TEMPERATURES[..4].contains(&temperature) {
+            path.filter(|p| p.is_file())
+                .map(|p| {
+                    let profile = std::fs::read(p)?;
+                    read_vcgt(&profile)
+                        .ok_or_else(|| io::Error::other("Invalid OEM ICC video card table"))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let desired = oem.unwrap_or_else(|| {
+            std::array::from_fn(|i| {
+                original[i].map(|sample| (f64::from(sample) * gain[i]).round() as u16)
+            })
+        });
+        let applied = match dc.write(&desired) {
+            Ok(applied) => applied,
+            Err(error) => {
+                let _ = dc.write(&current);
+                return Err(error);
+            }
+        };
+        self.saved = Some(Calibration {
+            path: panel.path,
+            original,
+            applied,
+            expected: desired,
+        });
+        Ok(oem.is_some())
+    }
+
+    pub fn restore(&mut self) -> io::Result<()> {
+        if let Some(saved) = &self.saved {
+            let panel = internal_panel()?;
+            if saved.path == panel.path {
+                let dc = Dc::open(&panel)?;
+                if dc.read()? == saved.applied {
+                    dc.write(&saved.original)?;
+                }
+            }
+        }
+        self.saved = None;
+        Ok(())
+    }
+
+    pub fn resume(&mut self) {
+        let Some(saved) = &mut self.saved else { return };
+        let Ok(panel) = internal_panel() else { return };
+        if panel.path != saved.path {
+            return;
+        }
+        let Ok(dc) = Dc::open(&panel) else { return };
+        if dc.read().is_ok_and(|ramp| ramp == saved.original) {
+            if let Ok(applied) = dc.write(&saved.expected) {
+                saved.applied = applied;
+            } else {
+                let _ = dc.write(&saved.original);
+            }
+        }
+    }
+}
