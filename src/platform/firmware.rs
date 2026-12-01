@@ -137,6 +137,15 @@ fn read_property(output: Option<IWbemClassWrapper>, name: &str) -> Result<u16> {
     )
 }
 
+fn decode_boost(disabled_flag: u16) -> Result<bool> {
+    // The FB0F setter takes an enable flag, while the getter returns NPCF.DBAC.
+    match disabled_flag {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(io::Error::other("Unexpected Dynamic Boost status").into()),
+    }
+}
+
 pub fn conflict() -> io::Result<Option<String>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -186,7 +195,7 @@ pub fn conflict() -> io::Result<Option<String>> {
     result
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
     Normal,
     Gaming,
@@ -198,14 +207,29 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn next_for_hotkey(self, on_ac: bool, validated_curve: bool) -> Self {
-        if !on_ac {
-            return if self == Self::Normal {
-                Self::Eco
-            } else {
-                Self::Normal
-            };
-        }
+    const SAVED_MODES: [Self; 5] = [
+        Self::Normal,
+        Self::Gaming,
+        Self::Eco,
+        Self::Maximum,
+        Self::Curve,
+    ];
+
+    fn saved() -> Option<Self> {
+        Self::SAVED_MODES
+            .get(settings::read_num("FanMode")? as usize)
+            .copied()
+    }
+
+    fn save(self) -> io::Result<()> {
+        let value = Self::SAVED_MODES
+            .iter()
+            .position(|&mode| mode == self)
+            .ok_or_else(|| io::Error::other("Unsupported cooling mode"))?;
+        settings::write_num("FanMode", value as u32)
+    }
+
+    fn next_for_hotkey(self, validated_curve: bool) -> Self {
         match self {
             Self::Normal => Self::Maximum,
             Self::Maximum | Self::Fixed if validated_curve => Self::Curve,
@@ -226,12 +250,11 @@ impl FanRequest {
     fn resolve(
         self,
         current: Mode,
-        on_ac: bool,
         read_curve: impl FnOnce() -> Result<Curve>,
     ) -> Result<(Mode, Option<Curve>)> {
         match self {
             Self::Select(mode) => {
-                if mode == Mode::Curve && on_ac && !can_activate_curve(&read_curve()?) {
+                if mode == Mode::Curve && !can_activate_curve(&read_curve()?) {
                     return Err(io::Error::other(
                         "Stored curve does not meet the safe cooling limits",
                     )
@@ -241,10 +264,9 @@ impl FanRequest {
             }
             Self::EditCurve(curve) => Ok((Mode::Curve, Some(curve))),
             Self::Cycle => {
-                let valid_curve = on_ac
-                    && matches!(current, Mode::Maximum | Mode::Fixed)
+                let valid_curve = matches!(current, Mode::Maximum | Mode::Fixed)
                     && read_curve().is_ok_and(|curve| can_activate_curve(&curve));
-                Ok((current.next_for_hotkey(on_ac, valid_curve), None))
+                Ok((current.next_for_hotkey(valid_curve), None))
             }
         }
     }
@@ -327,30 +349,27 @@ impl Firmware {
         Ok(())
     }
 
+    fn boost_enabled(&self) -> Result<bool> {
+        decode_boost(self.read("GetDynamicBoostStatus")?)
+    }
+
     fn change_boost(&self, enabled: bool) -> Result<()> {
-        const GET_BOOST: &str = "GetDynamicBoostStatus";
         const SET_BOOST: &str = "SetDynamicBoostStatus";
         self.authorize()?;
         self.writer()?.needs(&[SET_BOOST])?;
-        let old = self.read(GET_BOOST)?;
-        let expected = u16::from(enabled);
-        if old > 1 {
-            return Err(io::Error::other("Unexpected Dynamic Boost status").into());
-        }
-        if old == expected {
+        if self.boost_enabled()? == enabled {
             return Ok(());
         }
         self.write(SET_BOOST, u8::from(enabled))?;
-        // The EC can publish the new Boost status after the WMI call returns.
-        let mut observed = self.read(GET_BOOST);
+        let mut observed = self.boost_enabled();
         for _ in 0..7 {
-            if observed.as_ref().is_ok_and(|value| *value == expected) {
+            if observed.as_ref().is_ok_and(|value| *value == enabled) {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(75));
-            observed = self.read(GET_BOOST);
+            observed = self.boost_enabled();
         }
-        if observed? != expected {
+        if observed? != enabled {
             return Err(
                 io::Error::other("Firmware did not confirm the Dynamic Boost setting").into(),
             );
@@ -431,16 +450,14 @@ impl Firmware {
             "SetAutoFanStatus",
             "SetNvThermalTarget",
         ])?;
-        let on_ac = matches!(power::supply(), Some((1, _)));
         let old = self.fan_state()?.mode();
-        let (mode, curve) = request.resolve(old, on_ac, || self.read_curve())?;
+        let (mode, curve) = request.resolve(old, || self.read_curve())?;
         if mode == Mode::Maximum {
             self.writer()?
                 .needs(&["SetFixedFanSpeed", "SetGPUFanDuty"])?;
         }
-        let requires_ac = matches!(mode, Mode::Maximum | Mode::Curve);
-        if requires_ac && !on_ac {
-            return Err(io::Error::other("This cooling mode requires AC power").into());
+        if curve.is_some() && !matches!(power::supply(), Some((1, _))) {
+            return Err(io::Error::other("Updating the fan curve requires AC power").into());
         }
         if old == Mode::Other && mode != Mode::Normal {
             return Err(
@@ -460,13 +477,13 @@ impl Firmware {
         };
         settings::write_num("FanRestorePending", 1)?;
         let result = (|| {
-            if requires_ac && !matches!(power::supply(), Some((1, _))) {
-                return Err(io::Error::other(
-                    "AC power was removed before switching cooling modes",
-                )
-                .into());
-            }
             if let (Some(proposed), Some(existing)) = (curve, previous_table) {
+                if !matches!(power::supply(), Some((1, _))) {
+                    return Err(io::Error::other(
+                        "AC power was removed before updating the fan curve",
+                    )
+                    .into());
+                }
                 self.set_flags(Mode::Normal)?;
                 self.write_curve(existing, proposed)?;
                 if !matches!(power::supply(), Some((1, _))) {
@@ -478,11 +495,6 @@ impl Firmware {
             }
             self.check_for_conflicts()?;
             self.set_flags(mode)?;
-            if requires_ac && !matches!(power::supply(), Some((1, _))) {
-                return Err(
-                    io::Error::other("AC power was removed while switching cooling modes").into(),
-                );
-            }
             if mode == Mode::Normal {
                 settings::write_num("FanRestorePending", 0)?;
             }
@@ -575,6 +587,17 @@ impl Firmware {
         result
     }
 
+    fn charge_limit_value(&self) -> Option<u16> {
+        match self.read("GetChargePolicy").ok()? {
+            0 => Some(100),
+            4 => self
+                .read("GetChargeStop")
+                .ok()
+                .filter(|v| (1..=100).contains(v)),
+            _ => None,
+        }
+    }
+
     fn duty(&self, method: &str) -> Option<u16> {
         let raw = self
             .read(method)
@@ -599,28 +622,14 @@ impl Firmware {
             duty1: self.duty("GetCPUFanDuty"),
             duty2: self.duty("GetGPUFanDuty"),
             mode: self.fan_state().ok().map(FanState::mode),
-            boost: self
-                .read("GetDynamicBoostStatus")
-                .ok()
-                .and_then(|v| match v {
-                    0 => Some(false),
-                    1 => Some(true),
-                    _ => None,
-                }),
-            charge: match self.read("GetChargePolicy").ok() {
-                Some(0) => Some(100),
-                Some(4) => self
-                    .read("GetChargeStop")
-                    .ok()
-                    .filter(|v| (1..=100).contains(v)),
-                _ => None,
-            },
+            boost: self.boost_enabled().ok(),
+            charge: self.charge_limit_value(),
             ..Telemetry::default()
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Telemetry {
     pub cpu: Option<u16>,
     pub gpu: Option<u16>,
@@ -637,6 +646,14 @@ pub struct Telemetry {
 
 pub fn saved_curve() -> Option<Curve> {
     decode_curve(settings::read_bytes("UserCurve")?)
+}
+
+fn save_curve(curve: &Curve) -> io::Result<()> {
+    let bytes: Vec<_> = curve
+        .iter()
+        .flat_map(|point| [point.temperature, point.duty])
+        .collect();
+    settings::write_bytes("UserCurve", &bytes)
 }
 
 pub fn oem_cached_curve() -> Option<Curve> {
@@ -680,11 +697,19 @@ fn memory() -> Option<u16> {
     (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.dwMemoryLoad as u16)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Command {
     Probe,
+    #[serde(skip)]
+    AttachHelper(u32, String),
     Sample,
+    #[serde(skip)]
     System(DeviceAction),
+    #[serde(skip)]
     Lighting(Option<(u8, Option<usize>)>),
+    #[serde(skip)]
+    RestoreLighting,
+    #[serde(skip)]
     Disks,
     Curve,
     Fan(Mode, Option<Curve>),
@@ -692,31 +717,45 @@ pub enum Command {
     Boost(bool),
     Charge(u8),
     DisplayOff,
+    SyncCooling,
+    HardwareAccess(bool),
+    RestorePreferences,
+    ApplyPreferences(Preferences),
     Safe,
     Quit,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Reply {
     Machine {
         label: String,
         target: bool,
         connected: bool,
         writable: bool,
+        access: bool,
         reason: Option<String>,
     },
     Telemetry(Telemetry),
+    #[serde(skip)]
     System(Devices),
+    #[serde(skip)]
     Lighting(Option<lighting::Lighting>),
+    #[serde(skip)]
     Disks(Vec<Disk>),
     Curve(Curve),
     CurveApplied(Curve),
     FanKey(Mode),
+    Access(bool),
     Done,
     Error(String),
     Quit,
 }
 
 fn ensure_watcher(watcher: &mut Option<Child>) -> io::Result<()> {
+    if settings::hardware_session() {
+        // The helper restores on pipe closure. It must not relaunch its per-user image elevated.
+        return Ok(());
+    }
     if let Some(child) = watcher.as_mut()
         && child.try_wait()?.is_none()
     {
@@ -804,19 +843,163 @@ fn machine() -> Result<Identity> {
     })
 }
 
+#[derive(Default)]
+struct SelectedCooling(Option<Mode>);
+
+impl SelectedCooling {
+    fn record(&mut self, mode: Mode) -> Mode {
+        self.0 = Some(mode);
+        mode
+    }
+
+    fn if_changed(&self, actual: Mode) -> Option<Mode> {
+        self.0.filter(|&selected| actual != selected)
+    }
+}
+
+fn sync_cooling(f: &Firmware, watcher: &mut Option<Child>, saved: &SelectedCooling) -> Result<()> {
+    if saved.0.is_some()
+        && let Some(mode) = saved.if_changed(f.fan_state()?.mode())
+    {
+        if mode != Mode::Normal {
+            f.authorize()?;
+            ensure_watcher(watcher)?;
+        }
+        f.change_fan(FanRequest::Select(mode))?;
+    }
+    Ok(())
+}
+
+impl Command {
+    fn can_use_helper(&self) -> bool {
+        !matches!(
+            self,
+            Self::System(_) | Self::Lighting(_) | Self::RestoreLighting | Self::Disks
+        )
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Preferences {
+    cooling: Option<Mode>,
+    boost: Option<bool>,
+    charge_limit: Option<u8>,
+}
+
+impl Preferences {
+    fn load() -> Self {
+        Self {
+            cooling: Mode::saved(),
+            boost: settings::read_num("DynamicBoost")
+                .filter(|&value| value <= 1)
+                .map(|value| value == 1),
+            charge_limit: settings::read_num("ChargeLimit")
+                .filter(|value| matches!(value, 60 | 80 | 100))
+                .map(|value| value as u8),
+        }
+    }
+}
+
+fn remember_remote(command: &Command, reply: &Reply) -> io::Result<()> {
+    match (command, reply) {
+        (Command::Fan(mode, _), Reply::CurveApplied(curve)) => {
+            mode.save()?;
+            save_curve(curve)
+        }
+        (Command::Fan(mode, _), Reply::Done) | (Command::FanKey, Reply::FanKey(mode)) => {
+            mode.save()
+        }
+        (Command::Boost(enabled), Reply::Done) => {
+            settings::write_num("DynamicBoost", u32::from(*enabled))
+        }
+        (Command::Charge(percent), Reply::Done) => {
+            settings::write_num("ChargeLimit", u32::from(*percent))
+        }
+        (Command::HardwareAccess(_), Reply::Access(enabled)) => {
+            settings::write_num("HardwareControl", u32::from(*enabled))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[derive(Default)]
+pub struct Worker {
+    firmware: Option<Firmware>,
+    watcher: Option<Child>,
+    target: bool,
+    selected_cooling: SelectedCooling,
+}
+
+impl Worker {
+    pub fn run(&mut self, command: Command) -> Reply {
+        let result = handle(
+            command,
+            &mut self.firmware,
+            &mut self.watcher,
+            &mut self.target,
+            &mut self.selected_cooling,
+        );
+        if settings::read_num("FanRestorePending") != Some(1)
+            && let Some(mut child) = self.watcher.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result.unwrap_or_else(|error| Reply::Error(error.to_string()))
+    }
+}
+
 pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
     let window = window as usize;
     let (to_worker, commands) = mpsc::channel();
     let (to_ui, replies) = mpsc::channel();
     thread::spawn(move || {
-        let mut firmware: Option<Firmware> = None;
-        let mut watcher: Option<Child> = None;
-        let mut target = false;
+        let mut local = Worker::default();
+        let mut helper: Option<std::fs::File> = None;
         let mut last_cpu_sample = None;
         for command in commands {
             let quit = matches!(command, Command::Quit);
-            let mut result = handle(command, &mut firmware, &mut watcher, &mut target);
-            if let Ok(Reply::Telemetry(telemetry)) = &mut result {
+            let mut reply = if let Command::AttachHelper(pid, nonce) = command {
+                match super::hardware_helper::connect(pid, &nonce).and_then(|mut pipe| {
+                    let mut reply = super::hardware_helper::call(&mut pipe, &Command::Probe)?;
+                    if let Reply::Machine {
+                        writable: true,
+                        access,
+                        ..
+                    } = &mut reply
+                    {
+                        let requested = settings::read_num("HardwareControl") == Some(1);
+                        if let Reply::Access(enabled) = super::hardware_helper::call(
+                            &mut pipe,
+                            &Command::HardwareAccess(requested),
+                        )? {
+                            *access = enabled;
+                        }
+                    }
+                    helper = Some(pipe);
+                    Ok(reply)
+                }) {
+                    Ok(reply) => reply,
+                    Err(error) => Reply::Error(error.to_string()),
+                }
+            } else if let Some(pipe) = helper.as_mut().filter(|_| command.can_use_helper()) {
+                let resolved = matches!(command, Command::RestorePreferences)
+                    .then(|| Command::ApplyPreferences(Preferences::load()));
+                match super::hardware_helper::call(pipe, resolved.as_ref().unwrap_or(&command)) {
+                    Ok(reply) => remember_remote(&command, &reply)
+                        .map_or_else(|error| Reply::Error(error.to_string()), |()| reply),
+                    Err(error) => {
+                        helper = None;
+                        Reply::Error(format!("AORUS hardware helper disconnected: {error}"))
+                    }
+                }
+            } else {
+                local.run(command)
+            };
+            if let Reply::Machine { target, .. } = &reply {
+                local.target = *target;
+            }
+            if let Reply::Telemetry(telemetry) = &mut reply {
                 telemetry.cpu_load = cpu_times().and_then(|now| {
                     last_cpu_sample
                         .replace(now)
@@ -824,13 +1007,6 @@ pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
                 });
                 telemetry.memory = memory();
             }
-            if settings::read_num("FanRestorePending") != Some(1)
-                && let Some(mut child) = watcher.take()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            let reply = result.unwrap_or_else(|e| Reply::Error(e.to_string()));
             if to_ui.send(reply).is_err() {
                 break;
             }
@@ -849,6 +1025,7 @@ fn handle(
     firmware: &mut Option<Firmware>,
     watcher: &mut Option<Child>,
     target: &mut bool,
+    selected_cooling: &mut SelectedCooling,
 ) -> Result<Reply> {
     if matches!(command, Command::Probe) {
         let identity = machine()?;
@@ -873,6 +1050,7 @@ fn handle(
             target: *target,
             connected: firmware.is_some(),
             writable: firmware.as_ref().is_some_and(|f| f.set.is_some()),
+            access: settings::read_num("HardwareControl") == Some(1),
             reason,
         });
     }
@@ -881,6 +1059,61 @@ fn handle(
             f.restore_owned()?;
         }
         return Ok(Reply::Quit);
+    }
+    if let Command::HardwareAccess(enabled) = command {
+        if enabled {
+            let f = firmware
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Writable AORUS ACPI WMI is unavailable"))?;
+            f.writer()?;
+            f.check_for_conflicts()?;
+        } else {
+            *selected_cooling = SelectedCooling::default();
+            if let Some(f) = firmware {
+                f.restore_owned()?;
+            }
+        }
+        settings::write_num("HardwareControl", u32::from(enabled))?;
+        return Ok(Reply::Access(enabled));
+    }
+    if matches!(
+        command,
+        Command::SyncCooling | Command::RestorePreferences | Command::ApplyPreferences(_)
+    ) {
+        if let Some(f) = firmware
+            && f.set.is_some()
+            && settings::read_num("HardwareControl") == Some(1)
+        {
+            let preferred = match command {
+                Command::RestorePreferences => Some(Preferences::load()),
+                Command::ApplyPreferences(preferred) => Some(preferred),
+                _ => None,
+            };
+            if let Some(preferred) = preferred {
+                selected_cooling.0 = preferred
+                    .cooling
+                    .filter(|mode| Mode::SAVED_MODES.contains(mode));
+                let cooling = sync_cooling(f, watcher, selected_cooling);
+                let boost = preferred.boost.map(|value| f.change_boost(value));
+                let charge = preferred
+                    .charge_limit
+                    .filter(|&value| {
+                        matches!(value, 60 | 80 | 100)
+                            && f.charge_limit_value() != Some(u16::from(value))
+                    })
+                    .map(|value| f.charge_limit(value));
+                cooling?;
+                if let Some(result) = boost {
+                    result?;
+                }
+                if let Some(result) = charge {
+                    result?;
+                }
+            } else {
+                sync_cooling(f, watcher, selected_cooling)?;
+            }
+        }
+        return Ok(Reply::Done);
     }
     match command {
         Command::Sample => {
@@ -906,7 +1139,36 @@ fn handle(
             if change.is_some() && settings::read_num("HardwareControl") != Some(1) {
                 return Err(io::Error::other("AORUS hardware control is disabled").into());
             }
-            return Ok(Reply::Lighting(lighting::controls(change)?));
+            let current = lighting::controls(change)?;
+            if let (Some((_, palette)), Some(current)) = (change, current) {
+                settings::write_bytes(
+                    "KeyboardLighting",
+                    &[
+                        current.brightness,
+                        palette
+                            .and(current.palette)
+                            .map_or(u8::MAX, |index| index as u8),
+                    ],
+                )?;
+            }
+            return Ok(Reply::Lighting(current));
+        }
+        Command::RestoreLighting => {
+            if *target
+                && settings::read_num("HardwareControl") == Some(1)
+                && conflict()?.is_none()
+                && let Some([level, palette]) = settings::read_bytes("KeyboardLighting")
+                && level <= 100
+                && let Some(current) = lighting::controls(None)?
+            {
+                let palette = (palette < 5 && current.rgb).then_some(usize::from(palette));
+                if current.brightness != level
+                    || palette.is_some_and(|index| current.palette != Some(index))
+                {
+                    return Ok(Reply::Lighting(lighting::controls(Some((level, palette)))?));
+                }
+            }
+            return Ok(Reply::Done);
         }
         _ => {}
     }
@@ -916,37 +1178,54 @@ fn handle(
     match command {
         Command::Curve => return Ok(Reply::Curve(f.read_curve()?)),
         Command::Fan(mode, curve) => {
+            if !Mode::SAVED_MODES.contains(&mode) || (mode != Mode::Curve && curve.is_some()) {
+                return Err(io::Error::other("Unsupported cooling mode").into());
+            }
             if mode != Mode::Normal {
                 f.authorize()?;
                 ensure_watcher(watcher)?;
             }
-            f.change_fan(curve.map_or(FanRequest::Select(mode), FanRequest::EditCurve))?;
+            selected_cooling
+                .record(
+                    f.change_fan(curve.map_or(FanRequest::Select(mode), FanRequest::EditCurve))?,
+                )
+                .save()?;
             if let Some(curve) = curve {
-                let bytes: Vec<_> = curve
-                    .into_iter()
-                    .flat_map(|p| [p.temperature, p.duty])
-                    .collect();
-                settings::write_bytes("UserCurve", &bytes)?;
+                save_curve(&curve)?;
                 return Ok(Reply::CurveApplied(curve));
             }
         }
         Command::FanKey => {
             f.authorize()?;
             ensure_watcher(watcher)?;
-            return Ok(Reply::FanKey(f.change_fan(FanRequest::Cycle)?));
+            let mode = selected_cooling.record(f.change_fan(FanRequest::Cycle)?);
+            mode.save()?;
+            return Ok(Reply::FanKey(mode));
         }
-        Command::Boost(enabled) => f.change_boost(enabled)?,
-        Command::Charge(percent) => f.charge_limit(percent)?,
+        Command::Boost(enabled) => {
+            f.change_boost(enabled)?;
+            settings::write_num("DynamicBoost", u32::from(enabled))?;
+        }
+        Command::Charge(percent) => {
+            f.charge_limit(percent)?;
+            settings::write_num("ChargeLimit", u32::from(percent))?;
+        }
         Command::DisplayOff => {
             f.authorize()?;
             f.write("SetBrightnessOff", 1)?;
         }
         Command::Safe => f.restore_owned()?,
         Command::Quit
+        | Command::AttachHelper(..)
+        | Command::SyncCooling
+        | Command::HardwareAccess(_)
+        | Command::RestorePreferences
+        | Command::ApplyPreferences(_)
         | Command::Probe
         | Command::Sample
         | Command::System(_)
         | Command::Disks
+        | Command::RestoreLighting
         | Command::Lighting(_) => unreachable!(),
     }
     Ok(Reply::Done)
@@ -955,6 +1234,13 @@ fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boost_status_is_the_npcf_disable_flag() {
+        assert!(decode_boost(0).unwrap());
+        assert!(!decode_boost(1).unwrap());
+        assert!(decode_boost(255).is_err());
+    }
 
     #[test]
     fn cpu_usage_uses_only_valid_sample_deltas() {
@@ -968,7 +1254,7 @@ mod tests {
 
     #[test]
     fn fan_hotkey_traverses_the_available_oem_modes() {
-        let next = |mode: Mode| mode.next_for_hotkey(true, true);
+        let next = |mode: Mode| mode.next_for_hotkey(true);
         assert_eq!(next(Mode::Normal), Mode::Maximum);
         assert_eq!(next(Mode::Maximum), Mode::Curve);
         assert_eq!(next(Mode::Fixed), Mode::Curve);
@@ -976,10 +1262,18 @@ mod tests {
         assert_eq!(next(Mode::Gaming), Mode::Eco);
         assert_eq!(next(Mode::Eco), Mode::Normal);
         assert_eq!(next(Mode::Other), Mode::Normal);
-        assert_eq!(Mode::Maximum.next_for_hotkey(true, false), Mode::Gaming);
-        assert_eq!(Mode::Normal.next_for_hotkey(false, true), Mode::Eco);
-        assert_eq!(Mode::Eco.next_for_hotkey(false, true), Mode::Normal);
-        assert_eq!(Mode::Fixed.next_for_hotkey(false, true), Mode::Normal);
+        assert_eq!(Mode::Maximum.next_for_hotkey(false), Mode::Gaming);
+    }
+
+    #[test]
+    fn reapply_the_single_selection_only_after_a_firmware_reset() {
+        let mut saved = SelectedCooling::default();
+        assert_eq!(saved.if_changed(Mode::Normal), None);
+        saved.record(Mode::Curve);
+        assert_eq!(saved.if_changed(Mode::Curve), None);
+        assert_eq!(saved.if_changed(Mode::Normal), Some(Mode::Curve));
+        saved.record(Mode::Eco);
+        assert_eq!(saved.if_changed(Mode::Curve), Some(Mode::Eco));
     }
 
     #[test]
@@ -999,17 +1293,15 @@ mod tests {
             Ok(curve)
         };
         assert_eq!(
-            FanRequest::Cycle
-                .resolve(Mode::Maximum, true, read)
-                .unwrap(),
+            FanRequest::Cycle.resolve(Mode::Maximum, read).unwrap(),
             (Mode::Curve, None)
         );
         assert_eq!(reads, 1);
         assert_eq!(
             FanRequest::Cycle
-                .resolve(Mode::Maximum, false, || panic!("EC table read on battery"))
+                .resolve(Mode::Normal, || panic!("unnecessary curve read"))
                 .unwrap(),
-            (Mode::Normal, None)
+            (Mode::Maximum, None)
         );
     }
 }

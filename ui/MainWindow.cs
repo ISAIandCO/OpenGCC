@@ -13,19 +13,23 @@ namespace OpenGCC;
 
 internal sealed partial class MainWindow : Window
 {
-    private enum Page { General, Monitoring, Cooling, Lighting, Storage, Settings }
+    private enum Page { General, Monitoring, Cooling, Lighting, Storage, Settings, Updates }
+
+    private sealed record PageView(StackPanel Body, List<(Control Control, Func<bool> Available)> Availability, Action Update);
 
     private static readonly string IconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "OpenGCC.ico");
     private readonly bool smoke;
     private readonly Backend backend = new();
     private readonly Grid root = new();
     private readonly NavigationView navigation = new() { IsSettingsVisible = false, IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed };
-    private readonly StackPanel body = new() { Spacing = 18, MaxWidth = 1120 };
+    private readonly ContentControl pageHost = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+    private readonly Dictionary<Page, PageView> pages = [];
+    private StackPanel body = null!;
     private readonly TextBlock title = new() { FontSize = 32, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
     private readonly TextBlock summary = new() { TextWrapping = TextWrapping.Wrap };
     private readonly InfoBar status = new() { IsClosable = true };
     private readonly DispatcherQueueTimer timer;
-    private readonly List<(Control Control, Func<bool> Available)> availability = [];
+    private List<(Control Control, Func<bool> Available)> availability = [];
     private TrayIcon? tray;
     private HotkeyOsd? osd;
     private Page page;
@@ -62,9 +66,9 @@ internal sealed partial class MainWindow : Window
         content.Children.Add(title);
         content.Children.Add(summary);
         content.Children.Add(status);
-        content.Children.Add(body);
+        content.Children.Add(pageHost);
         navigation.Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        navigation.Loaded += (_, _) => navigation.SelectedItem = navigation.MenuItems[(int)page];
+        navigation.Loaded += (_, _) => SelectCurrentPage();
         navigation.SelectionChanged += (sender, args) =>
         {
             if (args.SelectedItem is NavigationViewItem { Tag: Page next } && next != page)
@@ -136,19 +140,44 @@ internal sealed partial class MainWindow : Window
         Page.Cooling => T("Cooling", "Охлаждение"),
         Page.Lighting => T("Lighting", "Подсветка"),
         Page.Storage => T("Storage", "Накопители"),
+        Page.Updates => T("Updates", "Обновления"),
         _ => T("Settings", "Настройки")
     };
 
     private void BuildNavigation()
     {
-        var glyphs = new[] { "\uE80F", "\uE9D9", "\uE81E", "\uE706", "\uEDA2", "\uE713" };
+        var glyphs = new[] { "\uE80F", "\uE9D9", "\uE81E", "\uE706", "\uEDA2", "\uE713", "\uE895" };
         navigation.MenuItems.Clear();
-        foreach (Page item in Enum.GetValues<Page>())
+        foreach (Page item in Enum.GetValues<Page>().Where(CanShowPage))
         {
             var entry = new NavigationViewItem { Content = PageTitle(item), Tag = item, Icon = new FontIcon { Glyph = glyphs[(int)item] } };
             navigation.MenuItems.Add(entry);
-            if (item == page && navigation.IsLoaded) navigation.SelectedItem = entry;
         }
+        if (navigation.IsLoaded) SelectCurrentPage();
+    }
+
+    private bool CanShowPage(Page item) => item != Page.Lighting || lighting.ValueKind == JsonValueKind.Object;
+
+    private void SelectCurrentPage() => navigation.SelectedItem = navigation.MenuItems
+        .OfType<NavigationViewItem>().FirstOrDefault(item => item.Tag is Page selected && selected == page);
+
+    private void SetLighting(JsonElement data)
+    {
+        bool wasVisible = CanShowPage(Page.Lighting);
+        lighting = data;
+        if (wasVisible == CanShowPage(Page.Lighting)) return;
+        if (!CanShowPage(page))
+        {
+            page = Page.General;
+            Render();
+        }
+        BuildNavigation();
+    }
+
+    private async Task DetectLightingAsync()
+    {
+        try { SetLighting(await backend.CallAsync("lighting")); }
+        catch { SetLighting(default); }
     }
 
     public async Task InitializeAsync()
@@ -181,14 +210,50 @@ internal sealed partial class MainWindow : Window
         await backend.CallAsync("devices");
         await backend.CallAsync("sample");
         await backend.CallAsync("disks");
-        foreach (Page item in Enum.GetValues<Page>())
+        var initial = body;
+        var savedSystem = system;
+        var savedTelemetry = telemetry;
+        system = JsonSerializer.SerializeToElement(new { temperature = 6800, profile = 1, source = 1 });
+        telemetry = JsonSerializer.SerializeToElement(new { charge = 100, boost = true, mode = "Gaming" });
+        UpdateControls();
+        IEnumerable<ComboBox> Pickers(UIElement element) => element switch
+        {
+            ComboBox picker => [picker],
+            Panel panel => panel.Children.SelectMany(Pickers),
+            _ => []
+        };
+        ComboBox Picker(string header) => Pickers(initial).Single(picker => Equals(picker.Header, header));
+        var charge = Picker(T("Charge limit", "Предел заряда"));
+        var boost = Picker("AI GPU Boost");
+        var temperature = Picker(T("Color temperature", "Цветовая температура"));
+        if (charge.SelectedIndex != 2 || boost.SelectedIndex != 1 || temperature.SelectedIndex != 4 ||
+            Picker(T("Scenario", "Сценарий")).Items.Count != 5)
+            throw new InvalidOperationException("General controls did not display the current settings.");
+        charge.SelectedIndex = 0;
+        system = JsonSerializer.SerializeToElement(new { temperature = 6800, profile = 1, source = 0 });
+        if (navigation.MenuItems.OfType<NavigationViewItem>().Any(item => Equals(item.Tag, Page.Lighting)))
+            throw new InvalidOperationException("The lighting tab appeared without a valid device profile.");
+        foreach (Page item in Enum.GetValues<Page>().Where(CanShowPage))
         {
             page = item;
             Render();
-            if (navigation.IsLoaded) navigation.SelectedItem = navigation.MenuItems[(int)item];
+            if (navigation.IsLoaded) SelectCurrentPage();
             if (body.Children.Count == 0 || title.Text != PageTitle(item))
                 throw new InvalidOperationException($"Could not render {item}.");
+            if (item == Page.Cooling)
+            {
+                var modes = Pickers(body).Single(picker => Equals(picker.Header, T("Select mode", "Выбор режима")));
+                if (modes.Items.Count != 5 || modes.Items.OfType<ComboBoxItem>().Any(mode => !mode.IsEnabled))
+                    throw new InvalidOperationException("The cooling mode list changed on battery.");
+            }
         }
+        page = Page.General;
+        Render();
+        if (navigation.IsLoaded) SelectCurrentPage();
+        if (!ReferenceEquals(body, initial) || charge.SelectedIndex != 0 || boost.SelectedIndex != 1 || temperature.SelectedIndex != 4)
+            throw new InvalidOperationException("Navigation replaced the existing page and lost its draft.");
+        system = savedSystem;
+        telemetry = savedTelemetry;
     }
 
     public void ShowWindow()
@@ -292,7 +357,7 @@ internal sealed partial class MainWindow : Window
                     await SampleAsync();
                     break;
                 case Page.Lighting:
-                    lighting = await backend.CallAsync("lighting");
+                    await DetectLightingAsync();
                     break;
                 case Page.Storage:
                     disks = await backend.CallAsync("disks");
@@ -314,13 +379,19 @@ internal sealed partial class MainWindow : Window
             case "machine":
                 machine = data;
                 UpdateControls();
+                ShowComponentSetupPrompt();
                 UpdateTimer();
+                if (!smoke && machine.Flag("target") == true) _ = DetectLightingAsync();
                 if (Foreground) _ = RefreshAsync();
                 break;
             case "system":
                 system = data;
                 UpdateControls();
                 if (Foreground && CoolingSensors) _ = SampleAsync();
+                break;
+            case "devices":
+                devices = data;
+                UpdateControls();
                 break;
             case "fanHotkey":
                 Osd(ModeName(data.String()));
@@ -377,41 +448,59 @@ internal sealed partial class MainWindow : Window
     }
 
     private async Task RunAsync(string op, object? value, Action<JsonElement>? result = null,
-        string? message = null, bool sampleAfter = false)
+        string? message = null, bool sampleAfter = false) => await RunExclusiveAsync(async () =>
+    {
+        var data = await backend.CallAsync(op, value);
+        result?.Invoke(data);
+        if (message is not null) Report(message);
+    }, sampleAfter);
+
+    private async Task RunExclusiveAsync(Func<Task> action, bool sampleAfter = false)
     {
         if (!ready || busy || exiting) return;
+        Page startedOn = page;
+        refreshGeneration++;
         busy = true;
         UpdateControls();
-        try
-        {
-            var data = await backend.CallAsync(op, value);
-            result?.Invoke(data);
-            if (message is not null) Report(message);
-        }
+        try { await action(); }
         catch (Exception error) { Report(error.Message, true); }
         finally
         {
             busy = false;
             UpdateControls();
         }
-        if (sampleAfter) await SampleAsync();
+        if (startedOn != page) await RefreshAsync();
+        else if (sampleAfter) await SampleAsync();
     }
 
     private void Render()
     {
-        updatePage = () => { };
-        availability.Clear();
-        body.Children.Clear();
         title.Text = PageTitle(page);
-        status.IsOpen = false;
-        switch (page)
+        if (!pages.TryGetValue(page, out var view))
         {
-            case Page.General: BuildGeneral(); break;
-            case Page.Monitoring: BuildMonitoring(); break;
-            case Page.Cooling: BuildCooling(); break;
-            case Page.Lighting: BuildLighting(); break;
-            case Page.Storage: BuildStorage(); break;
-            case Page.Settings: BuildSettings(); break;
+            body = new StackPanel { Spacing = 18, MaxWidth = 1120 };
+            availability = [];
+            updatePage = () => { };
+            switch (page)
+            {
+                case Page.General: BuildGeneral(); break;
+                case Page.Monitoring: BuildMonitoring(); break;
+                case Page.Cooling: BuildCooling(); break;
+                case Page.Lighting: BuildLighting(); break;
+                case Page.Storage: BuildStorage(); break;
+                case Page.Settings: BuildSettings(); break;
+                case Page.Updates: BuildComponentUpdates(); break;
+            }
+            view = new(body, availability, updatePage);
+            pages.Add(page, view);
+        }
+        body = view.Body;
+        availability = view.Availability;
+        updatePage = view.Update;
+        if (!ReferenceEquals(pageHost.Content, body))
+        {
+            pageHost.Content = body;
+            status.IsOpen = false;
         }
         UpdateControls();
         UpdateTimer();
@@ -448,8 +537,8 @@ internal sealed partial class MainWindow : Window
         if (!ready) return T("Connecting to the hardware backend…", "Подключение к аппаратному модулю…");
         if (machine.Flag("target") != true) return T("AORUS 5 SE4 was not detected.", "AORUS 5 SE4 не обнаружен.");
         if (system.Text("conflict") is { } process) return T($"Hardware control is in use by {process}.", $"Оборудованием управляет {process}.");
-        if (NeedsElevation) return T("Windows denied access to AORUS ACPI WMI. Restart with administrator rights to retry.",
-            "Windows отказала в доступе к ACPI WMI AORUS. Перезапустите приложение от имени администратора.");
+        if (NeedsElevation) return T("Windows requires administrator approval for firmware access in this session.",
+            "Для доступа к прошивке в этом сеансе нужно подтверждение администратора.");
         if (machine.Flag("writable") != true) return machine.Text("reason") ??
             T("AORUS firmware write access is unavailable.", "Запись в прошивку AORUS недоступна.");
         return system.Flag("access") == true ? T("AORUS hardware control enabled", "Управление оборудованием AORUS включено") :

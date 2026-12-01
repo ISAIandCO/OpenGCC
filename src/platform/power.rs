@@ -12,6 +12,8 @@ pub const PLAN_CHANGED: GUID = GUID::from_u128(0x31f9f286_5084_42fe_b720_2b02649
 const CPU_GROUP: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
 const CPU_MAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
 const CPU_EPP: GUID = GUID::from_u128(0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863);
+const VIDEO_GROUP: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40cc99);
+const BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
 const BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
 const MANAGED: [GUID; 2] = [
     GUID::from_u128(0x59dd82fd_601a_43e7_a11c_d9bd37aef1cd),
@@ -69,6 +71,50 @@ pub fn active_name() -> io::Result<String> {
     Ok(String::from_utf16_lossy(&name[..end]))
 }
 
+fn brightness(scheme: &GUID, on_ac: bool) -> io::Result<u32> {
+    let read = if on_ac {
+        PowerReadACValueIndex
+    } else {
+        PowerReadDCValueIndex
+    };
+    let mut value = 0;
+    check(unsafe { read(null_mut(), scheme, &VIDEO_GROUP, &BRIGHTNESS, &mut value) })?;
+    Ok(value)
+}
+
+fn write_brightness(scheme: &GUID, on_ac: bool, value: u32) -> io::Result<()> {
+    let write = if on_ac {
+        PowerWriteACValueIndex
+    } else {
+        PowerWriteDCValueIndex
+    };
+    check(unsafe { write(null_mut(), scheme, &VIDEO_GROUP, &BRIGHTNESS, value) })
+}
+
+pub fn save_brightness(percent: u8) -> io::Result<()> {
+    let on_ac = match supply().map(|(source, _)| source) {
+        Some(1) => true,
+        Some(0) => false,
+        _ => {
+            return Err(io::Error::other(
+                "Windows did not identify the active power source",
+            ));
+        }
+    };
+    let scheme = active()?;
+    let value = u32::from(percent);
+    let previous = brightness(&scheme, on_ac)?;
+    if previous != value {
+        write_brightness(&scheme, on_ac, value)?;
+        // The plan must be reactivated after changing one of its settings.
+        if let Err(error) = check(unsafe { PowerSetActiveScheme(null_mut(), &scheme) }) {
+            let _ = write_brightness(&scheme, on_ac, previous);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn previous() -> GUID {
     settings::read_bytes("PreviousPlan")
         .map(from_bytes)
@@ -124,6 +170,13 @@ pub fn apply(profile: PowerProfile) -> io::Result<()> {
         ] {
             check(unsafe { PowerWriteACValueIndex(null_mut(), &new, &CPU_GROUP, &setting, ac) })?;
             check(unsafe { PowerWriteDCValueIndex(null_mut(), &new, &CPU_GROUP, &setting, dc) })?;
+        }
+        if previously_managed {
+            for on_ac in [true, false] {
+                if let Ok(value) = brightness(&old, on_ac) {
+                    write_brightness(&new, on_ac, value)?;
+                }
+            }
         }
         check(unsafe { PowerSetActiveScheme(null_mut(), &new) })
     })();

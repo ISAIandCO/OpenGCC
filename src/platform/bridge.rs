@@ -51,9 +51,12 @@ struct Bridge {
     event_stop: Option<futures::channel::oneshot::Sender<()>>,
     events: Vec<HPOWERNOTIFY>,
     keys: [Option<Instant>; 8],
+    device_keys: hotkeys::DeviceKeys,
     target: bool,
     connected: bool,
     writable: bool,
+    access: bool,
+    recovered: bool,
     quitting: bool,
     smoke: bool,
     source: Option<u8>,
@@ -84,22 +87,22 @@ impl Bridge {
             .unwrap_or(PowerProfile::PRESETS[0]);
         json!({"source": source, "battery": battery, "plan": power::active_name().ok(),
             "profile": profile, "profile_values": values.values(),
-            "access": settings::read_num("HardwareControl") == Some(1),
+            "access": self.access,
             "temperature": self.display_temperature,
             "conflict": self.target.then(|| firmware::conflict().ok().flatten()).flatten()})
     }
 
     fn power_changed(&mut self) {
         let source = power::supply().map(|(source, _)| source);
-        if self.source == Some(1) && source != Some(1) {
-            self.safe();
+        if !self.quitting && source != self.source && matches!(source, Some(0 | 1)) {
+            self.command(None, Command::SyncCooling);
         }
         self.source = source;
         send(json!({"event": "system", "data": self.system_state()}));
     }
 
     fn safe(&mut self) {
-        if !self.smoke && self.connected && settings::read_num("FanRestorePending") == Some(1) {
+        if !self.smoke && self.connected {
             self.command(None, Command::Safe);
         }
     }
@@ -169,28 +172,6 @@ impl Bridge {
                 success(id, self.curve_state());
                 return Ok(());
             }
-            "hardwareAccess" => {
-                let enabled = boolean()?;
-                if enabled {
-                    if !self.writable {
-                        return Err(
-                            io::Error::other("Writable AORUS ACPI WMI is unavailable").into()
-                        );
-                    }
-                    if let Some(name) = firmware::conflict()? {
-                        return Err(io::Error::other(format!(
-                            "Another hardware controller is running ({name})"
-                        ))
-                        .into());
-                    }
-                }
-                settings::write_num("HardwareControl", u32::from(enabled))?;
-                if !enabled {
-                    self.safe();
-                }
-                success(id, self.system_state());
-                return Ok(());
-            }
             "power" => {
                 let values: [u32; 4] = serde_json::from_value(value.clone())?;
                 let profile = PowerProfile::from_values(values).ok_or_else(invalid)?;
@@ -230,6 +211,12 @@ impl Bridge {
         }
         let command = match op {
             "probe" => Command::Probe,
+            "helperConnect" => {
+                let (pid, nonce) = serde_json::from_value(value.clone())?;
+                self.recovered = false;
+                Command::AttachHelper(pid, nonce)
+            }
+            "hardwareAccess" => Command::HardwareAccess(boolean()?),
             "sample" => Command::Sample,
             "devices" => Command::System(DeviceAction::Read),
             "brightness" => Command::System(DeviceAction::Brightness(percent()?)),
@@ -293,9 +280,19 @@ impl Bridge {
         }
         self.keys[key as usize] = Some(now);
         match key {
+            Hotkey::Wifi | Hotkey::BrightnessDown | Hotkey::BrightnessUp
+                if firmware::conflict().is_ok_and(|process| process.is_none()) =>
+            {
+                let action = if key == Hotkey::Wifi {
+                    DeviceAction::ToggleWifi
+                } else {
+                    DeviceAction::BrightnessStep(key == Hotkey::BrightnessUp)
+                };
+                self.command(None, Command::System(action));
+            }
             Hotkey::Fan | Hotkey::Display
                 if self.writable
-                    && settings::read_num("HardwareControl") == Some(1)
+                    && self.access
                     && firmware::conflict().is_ok_and(|process| process.is_none()) =>
             {
                 self.command(
@@ -315,10 +312,11 @@ impl Bridge {
         while let Ok(reply) = self.replies.try_recv() {
             let id = self.pending.pop_front().flatten();
             let (event, data) = match reply {
-                Reply::Machine { label, target, connected, writable, reason } => {
+                Reply::Machine { label, target, connected, writable, access, reason } => {
                     self.target = target;
                     self.connected = connected;
                     self.writable = writable;
+                    self.access = access;
                     if self.draft.is_none() && target {
                         self.draft = firmware::oem_cached_curve();
                     }
@@ -331,7 +329,14 @@ impl Bridge {
                         }
                         self.event_stop = connected.then(|| hotkeys::subscribe(self.window));
                     }
-                    self.safe();
+                    if connected && !self.recovered {
+                        self.recovered = true;
+                        self.safe();
+                        if !self.smoke && writable && access {
+                            self.command(None, Command::RestorePreferences);
+                            self.command(None, Command::RestoreLighting);
+                        }
+                    }
                     self.machine = json!({"label": label, "target": target, "connected": connected,
                         "writable": writable, "reason": reason});
                     ("machine", self.machine.clone())
@@ -345,10 +350,15 @@ impl Bridge {
                     "muted": d.muted, "wifi": d.wifi, "bluetooth": d.bluetooth})),
                 Reply::Lighting(l) => ("lighting", json!(l.map(|l| json!({"brightness": l.brightness,
                     "rgb": l.rgb, "palette": l.palette})))),
-                Reply::Disks(disks) => ("disks", json!(disks.into_iter().map(|d| json!({
-                    "name": d.friendly_name, "bytes": d.size, "health": d.health_status, "type": d.media_type,
-                    "bus": d.bus_type, "firmware": d.firmware_version
-                })).collect::<Vec<_>>())),
+                Reply::Disks(disks) => ("disks", json!(disks.into_iter().map(|d| {
+                    let telemetry = d.telemetry.unwrap_or_default();
+                    json!({
+                        "name": d.friendly_name, "bytes": d.size, "health": d.health_status, "type": d.media_type,
+                        "bus": d.bus_type, "firmware": d.firmware_version, "temperature": telemetry.temperature,
+                        "wear": telemetry.wear, "power_on_hours": telemetry.power_on_hours,
+                        "bytes_written": telemetry.bytes_written, "bytes_read": telemetry.bytes_read
+                    })
+                }).collect::<Vec<_>>())),
                 Reply::Curve(curve) | Reply::CurveApplied(curve) => {
                     if curve_len(&curve).is_none() {
                         error(id, "The firmware returned an unusable fan curve");
@@ -359,6 +369,14 @@ impl Bridge {
                     ("curve", self.curve_state())
                 }
                 Reply::FanKey(mode) => ("fanHotkey", json!(format!("{mode:?}"))),
+                Reply::Access(enabled) => {
+                    self.access = enabled;
+                    if enabled {
+                        self.command(None, Command::RestorePreferences);
+                        self.command(None, Command::RestoreLighting);
+                    }
+                    ("system", self.system_state())
+                }
                 Reply::Done => ("changed", Value::Null),
                 Reply::Error(message) => {
                     error(id, message);
@@ -415,7 +433,17 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             WM_INPUT => {
-                if let Some(key) = hotkeys::raw(lparam) {
+                if bridge.target
+                    && !bridge.smoke
+                    && !bridge.quitting
+                    && let Some(input) = hotkeys::raw(lparam)
+                    && let Some(key) = bridge.device_keys.input(window, input)
+                {
+                    bridge.key(key);
+                }
+            }
+            WM_TIMER => {
+                if let Some(key) = bridge.device_keys.timeout(window, wparam) {
                     bridge.key(key);
                 }
             }
@@ -429,9 +457,18 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             WM_POWERBROADCAST if !bridge.smoke => {
+                if wparam as u32 == PBT_POWERSETTINGCHANGE
+                    && let Some(value) = unsafe { hotkeys::changed_brightness(lparam) }
+                {
+                    if let Some(key) = bridge.device_keys.brightness(window, value) {
+                        send(json!({"event": "hotkey", "data": format!("{key:?}")}));
+                    }
+                    return 1;
+                }
                 match wparam as u32 {
                     PBT_APMSUSPEND => bridge.safe(),
                     PBT_APMRESUMEAUTOMATIC => {
+                        bridge.recovered = false;
                         bridge.command(None, Command::Probe);
                         bridge.display.resume();
                     }
@@ -450,6 +487,11 @@ unsafe extern "system" fn window_proc(
 
 pub fn run() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [argument, sid, nonce] = args.as_slice()
+        && argument == "--hardware-helper"
+    {
+        std::process::exit(super::hardware_helper::serve(sid, nonce).map_or(1, |()| 0));
+    }
     if let [arg, pid] = args.as_slice()
         && arg == "--watch-cooling"
     {
@@ -463,7 +505,13 @@ pub fn run() {
     }
     let smoke = args.iter().any(|arg| arg == "--smoke-test");
     unsafe {
-        let mutex = CreateMutexW(null(), 0, INSTANCE_MUTEX);
+        // The smoke protocol accepts read-only commands and never takes cooling ownership.
+        let mutex_name = if smoke {
+            w!("Local\\OpenGCC.ReadOnlySmoke")
+        } else {
+            INSTANCE_MUTEX
+        };
+        let mutex = CreateMutexW(null(), 0, mutex_name);
         let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
         if mutex.is_null() || already_running {
             error(None, "Another OpenGCC hardware backend is running");
@@ -511,9 +559,12 @@ pub fn run() {
             event_stop: None,
             events: Vec::new(),
             keys: [None; 8],
+            device_keys: hotkeys::DeviceKeys::default(),
             target: false,
             connected: false,
             writable: false,
+            access: false,
+            recovered: false,
             quitting: false,
             smoke,
             source: power::supply().map(|(source, _)| source),
@@ -527,6 +578,7 @@ pub fn run() {
                 &power::AC_DC_SOURCE,
                 &power::PLAN_CHANGED,
                 &super::GUID_BATTERY,
+                &hotkeys::BRIGHTNESS_CHANGED,
             ] {
                 let handle =
                     RegisterPowerSettingNotification(window, guid, DEVICE_NOTIFY_WINDOW_HANDLE);

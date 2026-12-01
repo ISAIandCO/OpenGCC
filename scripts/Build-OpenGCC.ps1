@@ -50,6 +50,20 @@ try {
     $bundleScripts = (New-Item -ItemType Directory -Path (Join-Path $bundle 'scripts')).FullName
     Copy-Item -LiteralPath 'scripts/Get-GccDiagnostics.ps1', 'scripts/Import-GccComponents.ps1', 'scripts/Install-OpenGCC.ps1' -Destination $bundleScripts
 
+    $extractorVersion = '26.06'
+    $extractorArchive = Join-Path $stage '7z2606-x64.exe'
+    $extractor = (New-Item -ItemType Directory -Path (Join-Path $bundle 'tools\7zip')).FullName
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "https://github.com/ip7z/7zip/releases/download/$extractorVersion/7z2606-x64.exe" -OutFile $extractorArchive
+    if ((Get-FileHash -LiteralPath $extractorArchive -Algorithm SHA256).Hash -ne '9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC') {
+        throw 'Unexpected SHA-256 for the 7-Zip distribution.'
+    }
+    & (Join-Path ([Environment]::SystemDirectory) 'tar.exe') -xf $extractorArchive -C $extractor '7z.exe' '7z.dll' 'License.txt'
+    if ($LASTEXITCODE) { throw "7-Zip extraction failed ($LASTEXITCODE)." }
+    foreach ($name in '7z.exe', '7z.dll', 'License.txt') {
+        if (!(Test-Path -LiteralPath (Join-Path $extractor $name) -PathType Leaf)) { throw "7-Zip resource is missing: $name" }
+    }
+    Set-Content -LiteralPath (Join-Path $extractor 'Source.txt') -Encoding ascii -Value "https://github.com/ip7z/7zip/releases/tag/$extractorVersion"
+
     $restored = Get-Content -Raw -LiteralPath 'ui/obj/project.assets.json' | ConvertFrom-Json
     $published = Get-Content -Raw -LiteralPath (Join-Path $bundle 'OpenGCC.deps.json') | ConvertFrom-Json
     $packages = @($restored.libraries.PSObject.Properties.Name | Where-Object { $_ -match '^Microsoft\.WindowsAppSDK[./]' }) +

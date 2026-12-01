@@ -2,6 +2,7 @@ pub(super) mod bridge;
 mod devices;
 mod display;
 mod firmware;
+mod hardware_helper;
 mod hotkeys;
 mod lighting;
 mod power;

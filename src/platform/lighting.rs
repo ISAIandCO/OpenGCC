@@ -219,7 +219,7 @@ fn read(device: &Device, kind: Controller) -> io::Result<Vec<u8>> {
         } else {
             "Keyboard firmware returned an unrecognized profile"
         };
-        return Err(io::Error::other(message));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
     Ok(data)
 }
@@ -247,7 +247,12 @@ pub fn controls(change: Option<(u8, Option<usize>)>) -> io::Result<Option<Lighti
     let Some((device, kind)) = find()? else {
         return Ok(None);
     };
-    let mut data = read(&device, kind)?;
+    let mut data = match read(&device, kind) {
+        Err(error) if change.is_none() && error.kind() == io::ErrorKind::InvalidData => {
+            return Ok(None);
+        }
+        result => result?,
+    };
     if let Some((brightness, palette)) = change {
         let old = state(&data, kind);
         if brightness > 100 || palette.is_some_and(|n| !old.rgb || n >= PALETTE.len()) {

@@ -24,7 +24,7 @@
 | Функция GCC | Подтверждение на AORUS 5 SE4 | Состояние OpenGCC и проверка |
 |---|---|---|
 | Планы питания | В интерфейсе GCC есть селектор Windows Balanced и другие планы. | Системные планы, EPP и предел CPU через PowrProf. Смена AC/DC и восстановление требуют проверки. |
-| Creator, Turbo, Gaming, Meeting, Power Saving Silence, автоматический AI | Пять сценариев и переключатель видны в GCC. OEM выбирает настройки CPU/GPU и других подсистем по сценарию. `CoreX15` предоставляет данные сценария для AC/DC и базы приложений. | Системный план питания охватывает часть поведения. Для полного сценария нужны значения политики SE4 и результаты применения по подсистемам. |
+| Creator, Turbo, Gaming, Meeting и Power Saving Silence | Установленный GCC связывает пять ручных сценариев с настройками охлаждения, питания Windows, цветовой температуры, подсветки и GPU Boost. Он отдельно передаёт номера политик CPU/GPU. | Сопоставление подтверждённых полей для AORUS приведено ниже. Автоматический выбор по активному приложению использует базу `CoreX15` и отдельный обработчик `ExecuteAuto`. |
 | Стандартное, производительное, экономичное и максимальное охлаждение | Режимы видны в OEM и OpenGCC на приложенных скриншотах. В OEM есть отдельные настройки режима для питания от сети, батареи и USB-C PD. | Именованные ACPI WMI методы и проверка режима. Фактическое переключение на FB0F и реакция на питание остаются для проверки. |
 | Пользовательская динамическая кривая | OEM сохраняет таблицу из 15 двухбайтовых пар `°C, PWM`. В сохранённой таблице этой установки семь уникальных точек, последняя пара `(75, 226)` занимает восемь дополнительных слотов. | Rust принимает первую точку 19 °C, отображает семь точек, сохраняет заполнение хвоста и изменяет дубликаты одновременно. На ноутбуке подтверждено чтение сохранённой кривой как предпросмотра. Чтение EC и запись требуют проверки с доступом к ACPI WMI. |
 | Пользовательская фиксированная скорость | Пункт виден в OEM. В модуле есть именованные методы фиксированного режима и скорости. | Доступен проверяемый код для максимума. Для фиксированного значения ниже максимума нужно подтвердить поведение термозащиты. |
@@ -54,24 +54,66 @@
 - В разметке `GeneralVD.gpu_box` установлены три позиции: `0` — GIGABYTE AI GPU Boost, `1` — NVIDIA Dynamic Boost, `2` — Off. Отдельный `gg_box` игрового профиля содержит NVIDIA Dynamic Boost и Off. Источник — BAML установленной `ucNotebook.dll`, `gpu_box` около смещения 23 545 741.
 - В ветке без Gpilot и AI Nexus `gpu_box_SelectionChanged` включает `SetDynamicBoostStatus` только для позиции `1`. Позиции `0` и `2` проходят через одну и ту же ветку `IL_00aa`, выключают Dynamic Boost и могут применить профиль процессора через `Boost.SetCpu` на питании от сети. `SaveKey` сохраняет выбранный индекс четвёртым полем записи сценария GCC. На данном ноутбуке сохранённый профиль Creator имел индекс `0`.
 - `NB_Controler.GetModelString` распознаёт SMBIOS `AORUS 5 SE` как `MODEL_X5MSE` и оставляет `bNvPowerCfg` выключенным. GPU-часть сценария `Execute_func` или `ExecuteAuto` проходит через `Boost.SetGpu` к `SetGpuOC`. В его таблице есть AORUS 15 SE4. Для SMBIOS `AORUS 5 SE` и `AORUS 5 SE4` совпадений нет, то есть на пути для этой модели параметры переопределения частот остаются нулевыми.
-- В WMI присутствует `SetAIBoostStatus`. Установленный код использует его в отдельном методе `CWMI.SetAIBoost208`. Селекторы `gpu_box` и `gg_box` этот метод не вызывают. В OpenGCC пользовательский переключатель NVIDIA работает через подтверждаемый `SetDynamicBoostStatus`. Режимы и сценарии GCC описаны по статическому коду и сохранённым значениям, без новых аппаратных записей.
+- В WMI присутствует `SetAIBoostStatus`. Установленный код использует его в отдельном методе `CWMI.SetAIBoost208`. Селекторы `gpu_box` и `gg_box` этот метод не вызывают. `Boost.SetDynamicBoost` вызывает `SetDynamicBoostStatus` в фоновом потоке без зависимости от службы GCC. Схема WMI на ноутбуке объявляет параметр `Data` типа `UInt8` и идентификатор 231 для обоих методов Dynamic Boost.
+- В таблице DSDT, считанной с FB0F, ветка 231 `\_SB.PC00.AMW0.WMBD` при включении пишет `NPCF.DBAC=0` и `NPCF.AMAT=120`, при выключении пишет `NPCF.DBAC=1` и `NPCF.AMAT=0`. Обе ветки уведомляют `NPCF` событием `0xC0`. Ветка 231 `WMBC` читает `NPCF.DBAC`. Поэтому OpenGCC передаёт `1` для включения и сравнивает прочитанный флаг с `0`. На ноутбуке после удаления GCC присутствует работоспособное устройство Windows «NVIDIA Platform Controllers and Framework». [Получение DSDT в Windows](https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable) · [Дизассемблер ACPICA](https://github.com/open-acpica/acpica/releases/tag/20251212)
+
+## Ручные сценарии установленного GCC
+
+В legacy-разметке Gen0 доступны пять ручных сценариев. `BtnAiClick` выбирает номер сценария, затем `SetKey` загружает пользовательские настройки, а `Execute_func` применяет политику охлаждения, CPU, GPU и Windows. В таблице приведён снимок `HKCU\Software\GCC` с проверенного ноутбука. Пользовательские поля могут отличаться на других установках.
+
+| Сценарий | ID и запись GCC | Охлаждение | План Windows | Панель | Подсветка | Флаг NVIDIA | Ступени CPU/GPU OEM |
+|---|---|---|---|---|---|---|---|
+| Creator | `1`, `Ckey=0_0_1_0` | Gaming | Balanced | 6500 K | RGB, 0% | Выкл. | 7/0 |
+| Turbo | `2`, `Tkey=2_0_4_1` | Turbo | High Performance | Native | Manual, 0% | Вкл. | 7/1, возможна подстановка из `DbSurvey` |
+| Gaming | `3`, `Gkey=0_0_0_0` | Gaming | Balanced | 6800 K | RGB, 0% | Вкл. | 4/1 |
+| Meeting от сети | `5`, `Mkey=1_0_1_0` | Quiet | Balanced | 6500 K | White, 0% | Выкл. | 6/0 |
+| Power Saving Silence от сети | `6`, `Skey=2_0_4_0` | Quiet | Power Saver | Native | Manual, 0% | Выкл. | 6/0 |
+| Meeting от батареи | `8`, `M_Dckey=1_32_1_0` | Quiet | Balanced | 6500 K | White, 50% до округления | Выкл. | 6/0 |
+| Power Saving Silence от батареи | `9`, `S_Dckey=2_0_4_0` | Quiet | Power Saver | Native | Manual, 0% | Выкл. | 6/0 |
+
+- `SaveKey` записывает режим подсветки, яркость в шестнадцатеричном виде, индекс профиля панели и индекс GPU. Для трёхзонной клавиатуры (`ThreeZoneKb=3`) `RecordConvertValue` читает процент напрямую, а `ValueToSetting` округляет 50% к 67% и передаёт 0% как ноль. `Manual` является подписью пункта GCC, выбор которого выходит из пути управления эффектом. Поддержка записи этих параметров зависит от подтверждения ответа HID. [Спецификация клавиатуры AORUS 5 SE4](https://www.gigabyte.com/us/Laptop/AORUS-5--Intel-12th-Gen/sp)
+- Пункты панели в `color_box` идут как 6800, 6500, 6000, 5800 K, Native. В игровом `gg_box` индекс `0` включает NVIDIA, а в общем `gpu_box` его включает индекс `1`. Для общего `gpu_box` индекс `0` обозначает режим GIGABYTE при выключенном флаге NVIDIA.
+- GCC сохраняет выбор отдельно в `AiMode` и `AiModeDc`. При переходе на батарею `AiPowerStatus` загружает `AiModeDc`. В снимке это внутренний профиль `7` с записью `Dckey`. В BAML есть отдельная кнопка Battery для сценария `4`, однако она имеет `Visibility=Collapsed`. Объявленные `CreatorDC`, `TurboDC` и `GamingDC` не подключены к обработчику выбора в проверенной разметке.
+- Ступени CPU/GPU передаются в процедуры `Boost.SetCpu` и `Boost.SetGpu` с дополнительными условиями модели и питания. Реализация Windows-профилей OpenGCC использует параметры PowrProf. OEM-ступени не являются значениями CPU Max, EPP или ваттами и требуют отдельного сопоставления и проверки.
+
+Источники наблюдения — установленная `ucNotebook.dll` версии 26.06.23.01, `GeneralVD.BtnAiClick`, `SetKey`, `SaveKey`, `Execute_func`, `AiPowerStatus`, `RecordConvertValue`, `ValueToSetting`, `BoostRecord` и BAML `color_box`/`kbeffect_box`. Разбор выполнялся без записи в аппаратуру или реестр GCC.
 
 ## Проверки на FB0F
 
+
 - В активной таблице EC при 75 °C первый слот имеет ШИМ 227, а следующие восемь — 226. В сохранённой таблице GCC все девять имеют 226. OpenGCC прочитал семь точек, применил ШИМ 229 к конечной группе и подтвердил режим Curve. После теста отдельно восстановлены и сверены все 15 исходных слотов.
-- На FB0F подтверждено переключение режимов Normal, Maximum, Eco и Gaming, а также возврат в Normal. Запись Dynamic Boost подтвердилась с задержкой. OpenGCC ждёт подтверждения этого флага после команды.
+- На FB0F подтверждено переключение режимов Normal, Maximum, Eco и Gaming, а также возврат в Normal. При прежней проверке менялось сырое значение WMI Dynamic Boost. Интерпретация этого значения уточнена по DSDT, SHA-256 `4f0cc056c8bd84f69dab890cfb7d35dbc32e3b1bbcc9a97ebce7a5f65821621f`.
 - Пять физических нажатий Fn + Esc от сети без GCC дали Maximum → Curve → Gaming → Eco → Normal. Пользовательский режим включился по исходной таблице EC. Переходы на батарее покрыты программным тестом.
 - На встроенной SDR-панели применены 6500 и 6800 К с обратным чтением из драйвера. Исходная гамма восстановлена. Windows подтвердила изменение и возврат яркости и громкости. Инвентаризация прочитала тип шины и версии прошивок обоих NVMe.
 - В одном коротком сравнительном замере при фоновом запуске два процесса OpenGCC использовали 189,5 МиБ рабочего набора и 98,5 МиБ частной памяти. Процесс GCC использовал 422,8 и 370,1 МиБ соответственно. Прирост процессорного времени за 12 секунд составил 0,43 с у OpenGCC и 3,15 с у GCC. Служба GprocSrvc работала в обоих замерах. Замер включает раннюю фазу запуска. GCC при запуске применил игровой режим и выключил Dynamic Boost. После замера восстановлены исходные Normal и Dynamic Boost On.
 
+## Обновления компонентов
+
+- В установленном GCC `Update_Tool_Fun.Save_to_File` сохраняет список в `GCCUpdate.txt`, а `Check_Version` сравнивает версии в строках списка. На проверенном ноутбуке в сохранённом списке были основная программа GCC, RGB Fusion, библиотеки ноутбука и накопителей и утилита Dragon.
+- В установленной `Update_Center.dll` 24.5.16.1 метод `Download_install_Software_Fn` передаёт ссылку выбранного пакета в `HTTP_DL_LIB.DL_File`. Затем `Run_Update` запускает установщик, а для обновления BIOS предусмотрен отдельный `Run_MB_Flash`.
+- GCC получает `GCC/ver2.ini` с соответствиями `Class_name` → `LIB`, затем запрашивает `[Info]` из `GCC/<LIB>/ver2.ini`. `GCC_Lib_Loader_Class.Get_All_Version` читает `<LIB> Version` в 64-битном разделе `HKLM\SOFTWARE\GIGABYTE\Control Center`. OpenGCC использует эти данные для GCC, RGB Fusion и библиотек ноутбука и накопителей на AORUS 5 SE4. Установщики скачиваются по HTTPS и открываются после проверки Authenticode и издателя GIGABYTE. [Карта модулей GIGABYTE](https://mb.download.gigabyte.com/FileList/Swhttp/LiveUpdate4/GCC/ver2.ini)
+- Ноутбучный модуль `CoreFrame.dll` сопоставляет AORUS 5 SE с `X5MVE`. Индекс `GCC/NewGen.xml` указывает на каталог этой платформы. OpenGCC сопоставляет записи драйверов с локальными именами и идентификаторами PnP, сравнивает версии и показывает загрузки подходящих обновлений. Из того же каталога читаются версии BIOS и EC и ссылка на скачивание прошивки. [Индекс моделей GIGABYTE](https://driverupdate.gigabytenb.com/GCC/NewGen.xml) · [Каталог X5MVE](https://driverupdate.gigabytenb.com/GCC/X5MVE.xml) · [Инвентаризация Windows](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/whqlprov/win32-pnpsigneddriver)
+- `CoreFrame.Detect.DragonV` проверяет версию `Realtek\Dragon\Dragon.exe`. Для записи 6.12.3101.4 OpenGCC использует официальный ZIP той же версии с проверенным SHA-256 и установщиком, подписанным Realtek. [Загрузки AORUS](https://www.aorus.com/laptops/AORUS-5--Intel-12th-Gen/support/driver)
+- Для пакетов Windows Update доступно отдельное сканирование и переход в раздел необязательных обновлений Windows. [Windows Update Agent](https://learn.microsoft.com/windows/win32/api/wuapi/nf-wuapi-iupdatesearcher-search)
+
 ## Идентификаторы анализа
+
+- `OSDMain.WndProc` обрабатывает OEM HID 0x7D/0x7E и вызывает `CPOWERAPI.SetBrightness` с шагом в 10 процентных пунктов. GCC сохраняет результат в активном плане Windows для текущего источника питания. `NB_Controler.Message_handler` передаёт 0x7C в `GeneralVD.WiFi_HotKey`, который использует `RadioModel.SetWiFiRadioState`. OpenGCC выполняет эти операции из активного сеанса Windows. Для совпадающего стандартного HID-отчёта или уже замеченного изменения яркости обработку оставляет Windows. [Microsoft HID для яркости](https://learn.microsoft.com/windows-hardware/drivers/hid/display-brightness-control) · [Microsoft HID для радио](https://learn.microsoft.com/windows-hardware/drivers/hid/airplane-mode-radio-management)
 
 | Проверка | REA Evidence |
 |---|---|
 | Целевые типы `ucNotebook.dll`, установленный вариант | `ev_b8a6ac5c9a916622ec59cd16fd0ef5bfdd8430c1c90969b7fba57f91a9664263` |
 | `GeneralVD`, `Boost` и сохранение AI GPU Boost в установленной `ucNotebook.dll` | `ev_380d0361cd8ac6b74b068b3f9384de44418f9a424f926c3d9760324a011efa05` |
+| Фоновый вызов WMI для NVIDIA Dynamic Boost из `Boost` | `ev_136e911937d86120fb36e3162351331c170885ed149d514766a65ba8f0b64ea2` |
+| `GeneralVD` и `BoostRecord` для ручных сценариев GCC | `ev_3cc191e9fc6be454b4cd201ab3baf03b24b40d5aa6ca635e9c12635f6f1dcab1` |
 | Целевые типы `ucNotebook.dll`, пакет 26.08.28.01 | `ev_e00a3830bd65917f756f66233d207fb12e560043c18583405857b7805786ff7b` |
 | Целевые типы `OSDwindow.exe`, установленный вариант | `ev_af4a99bf798c07c43f434cf47a013d1bd5840de4b5be3e123b8c8d35a88c48c4` |
 | Целевые типы `OSDwindow.exe`, пакет 26.08.28.01 | `ev_31670279ef65cf41f410450e051464820024a45d3b77df54bbf6ade98067e5ee` |
+| `OSDMain` и `FloatingOSDWindow` для яркости Fn | `ev_b919b8364c0eab0295288d51e361de338194beb0f53cd8fd45c40601283147ca` |
+| `NB_Controler`, `GeneralVD`, `RadioModel` для Fn Wi-Fi | `ev_ac0b09c399c8dfa55e104c1dc52c029a33d34a59246c78157f170d29cc66b2c1` |
+| Методы сравнения, сохранения и установки обновлений в установленной `Update_Center.dll` | `ev_2c736e00816270c78cbbebd2fa923c2fd4742912ebd794b7fc314589150eebeb` |
+| Карта модулей и сервер обновлений в `GCC_Main_COMM_Fun.dll` | `ev_e40c4a6baddc1684a5d1be7907b7797337fbd4d589590ddc5e9bd58b64945f08` |
+| Чтение установленных версий в `ExtLIB_Loader_Lib.dll` | `ev_f387067e411c468e1a7248f8756cda24d8f48b4d75201a555f58a204cd5ec103` |
+| Каталог ноутбуков, сопоставление моделей и версии драйверов в `CoreFrame.dll` | `ev_dbb1280269ae0d61fff8f51650e404e0a0d9436a5a2333b770a074164993133f` |
 | Установленный `GBTService.exe` | `ev_8c6f399157e8c6b2f303f439a7626d358642343a2da68da26a3a0a5775b4086b` |
 | Установленный `NvFunc.dll`, классификация PE | `ev_f1037ff2603f551e68f74ea12942bfc14cf64764b8d456f299d9f8568ddba542` |

@@ -128,6 +128,7 @@ pub const POINTS: usize = 15;
 pub const MAX_DUTY: u8 = 229;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 pub struct FanPoint {
     pub temperature: u8,
     pub duty: u8,

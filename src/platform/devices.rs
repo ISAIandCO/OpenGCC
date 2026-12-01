@@ -1,11 +1,22 @@
 use serde::Deserialize;
+use std::fs::OpenOptions;
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::{io, ptr::null};
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows_sys::Win32::Storage::Nvme::{NVME_HEALTH_INFO_LOG, NVME_LOG_PAGE_HEALTH_INFO};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    IOCTL_STORAGE_QUERY_PROPERTY, NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeNvme,
+    STORAGE_PROPERTY_ID, STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA,
+    STORAGE_QUERY_TYPE, StorageDeviceProtocolSpecificProperty,
+};
 use wmi::WMIConnection;
+
+use super::power;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -13,9 +24,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub enum DeviceAction {
     Read,
     Brightness(u8),
+    BrightnessStep(bool),
     Volume(u8),
     Mute(bool),
     Wifi(bool),
+    ToggleWifi,
     Bluetooth(bool),
 }
 
@@ -60,35 +73,42 @@ fn brightness(wmi: &WMIConnection) -> Result<PanelBrightness> {
     Ok(panel)
 }
 
-fn set_brightness(requested: u8) -> Result<()> {
+fn set_brightness(request: impl FnOnce(u8) -> u8) -> Result<()> {
     let wmi = WMIConnection::with_namespace_path("ROOT\\WMI")?;
     let panel = brightness(&wmi)?;
+    let requested = request(panel.current);
     let actual = panel
         .levels
         .into_iter()
         .filter(|v| *v <= 100)
         .min_by_key(|level| level.abs_diff(requested))
         .ok_or_else(|| io::Error::other("The panel exposes no supported brightness levels"))?;
-    if panel.current == actual {
-        return Ok(());
+    if panel.current != actual {
+        let methods: Vec<BrightnessMethods> =
+            wmi.raw_query("SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE")?;
+        let [method] = methods
+            .try_into()
+            .map_err(|_| io::Error::other("Expected one active brightness method"))?;
+        let method: BrightnessMethods = method;
+        wmi.exec_instance_method::<BrightnessMethods, ()>(
+            &method.path,
+            "WmiSetBrightness",
+            BrightnessInput {
+                timeout: 0,
+                brightness: actual,
+            },
+        )?;
+        if brightness(&wmi)?.current != actual {
+            return Err(
+                io::Error::other("The panel did not confirm the requested brightness").into(),
+            );
+        }
     }
-    let methods: Vec<BrightnessMethods> =
-        wmi.raw_query("SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE")?;
-    let [method] = methods
-        .try_into()
-        .map_err(|_| io::Error::other("Expected one active brightness method"))?;
-    let method: BrightnessMethods = method;
-    wmi.exec_instance_method::<BrightnessMethods, ()>(
-        &method.path,
-        "WmiSetBrightness",
-        BrightnessInput {
-            timeout: 0,
-            brightness: actual,
-        },
-    )?;
-    if brightness(&wmi)?.current != actual {
-        return Err(io::Error::other("The panel did not confirm the requested brightness").into());
-    }
+    power::save_brightness(actual).map_err(|error| {
+        io::Error::other(format!(
+            "The brightness was applied but could not be saved in the Windows power plan ({error})"
+        ))
+    })?;
     Ok(())
 }
 
@@ -163,12 +183,25 @@ fn set_radio(kind: RadioKind, enable: bool) -> Result<()> {
 pub fn controls(action: DeviceAction) -> Result<Devices> {
     let winrt = WinRt::initialize();
     match action {
-        DeviceAction::Brightness(percent) => set_brightness(percent)?,
+        DeviceAction::Brightness(percent) => set_brightness(|_| percent)?,
+        DeviceAction::BrightnessStep(increase) => set_brightness(|current| {
+            if increase {
+                current.saturating_add(10).min(100)
+            } else {
+                current.saturating_sub(10)
+            }
+        })?,
         DeviceAction::Volume(percent) => unsafe {
             audio()?.SetMasterVolumeLevelScalar(f32::from(percent) / 100.0, null())?;
         },
         DeviceAction::Mute(value) => unsafe { audio()?.SetMute(value, null())? },
         DeviceAction::Wifi(value) => set_radio(RadioKind::WiFi, value)?,
+        DeviceAction::ToggleWifi => {
+            let enabled = radio_states()?
+                .0
+                .ok_or_else(|| io::Error::other("No controllable Wi-Fi radio is available"))?;
+            set_radio(RadioKind::WiFi, !enabled)?;
+        }
         DeviceAction::Bluetooth(value) => set_radio(RadioKind::Bluetooth, value)?,
         DeviceAction::Read => {}
     }
@@ -203,11 +236,214 @@ pub struct Disk {
     pub media_type: u16,
     pub bus_type: Option<u16>,
     pub firmware_version: Option<String>,
+    device_id: Option<String>,
+    unique_id: Option<String>,
+    #[serde(skip)]
+    pub telemetry: Option<DiskTelemetry>,
+}
+
+#[derive(Default)]
+pub struct DiskTelemetry {
+    pub temperature: Option<i32>,
+    pub wear: Option<u8>,
+    pub power_on_hours: Option<u64>,
+    pub bytes_written: Option<u64>,
+    pub bytes_read: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DiskEndpoint {
+    unique_id: Option<String>,
+    size: Option<u64>,
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ReliabilityCounter {
+    device_id: Option<String>,
+    temperature: Option<u8>,
+    wear: Option<u8>,
+    power_on_hours: Option<u16>,
+}
+
+#[repr(C)]
+struct NvmeRequest {
+    property: STORAGE_PROPERTY_ID,
+    query_type: STORAGE_QUERY_TYPE,
+    protocol: STORAGE_PROTOCOL_SPECIFIC_DATA,
+    payload: [u8; size_of::<NVME_HEALTH_INFO_LOG>()],
+}
+
+fn read_nvme(path: &str) -> Option<DiskTelemetry> {
+    let disk = OpenOptions::new().access_mode(0).open(path).ok()?;
+    let mut request = NvmeRequest {
+        property: StorageDeviceProtocolSpecificProperty,
+        query_type: PropertyStandardQuery,
+        protocol: STORAGE_PROTOCOL_SPECIFIC_DATA {
+            ProtocolType: ProtocolTypeNvme,
+            DataType: NVMeDataTypeLogPage as u32,
+            ProtocolDataRequestValue: NVME_LOG_PAGE_HEALTH_INFO as u32,
+            ProtocolDataRequestSubValue: 0,
+            ProtocolDataOffset: size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32,
+            ProtocolDataLength: size_of::<NVME_HEALTH_INFO_LOG>() as u32,
+            FixedProtocolReturnData: 0,
+            ProtocolDataRequestSubValue2: 0,
+            ProtocolDataRequestSubValue3: 0,
+            ProtocolDataRequestSubValue4: 0,
+        },
+        payload: [0; size_of::<NVME_HEALTH_INFO_LOG>()],
+    };
+    let buffer = (&mut request as *mut NvmeRequest).cast();
+    let capacity = size_of::<NvmeRequest>() as u32;
+    let mut returned = 0;
+    // IOCTL_STORAGE_QUERY_PROPERTY reads the SMART log page through the documented buffered request.
+    let success = unsafe {
+        DeviceIoControl(
+            disk.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            buffer,
+            capacity,
+            buffer,
+            capacity,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if success == 0 || returned > capacity {
+        return None;
+    }
+    parse_nvme(unsafe { std::slice::from_raw_parts(buffer.cast(), returned as usize) })
+}
+
+fn parse_nvme(response: &[u8]) -> Option<DiskTelemetry> {
+    let header_size = size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>() as u32;
+    response.get(..header_size as usize)?;
+    let header = unsafe {
+        response
+            .as_ptr()
+            .cast::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>()
+            .read_unaligned()
+    };
+    let protocol = header.ProtocolSpecificData;
+    if header.Version != header_size
+        || header.Size != header_size
+        || protocol.ProtocolType != ProtocolTypeNvme
+        || protocol.DataType != NVMeDataTypeLogPage as u32
+        || protocol.ProtocolDataOffset < size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32
+        || protocol.ProtocolDataLength < size_of::<NVME_HEALTH_INFO_LOG>() as u32
+    {
+        return None;
+    }
+    let offset = std::mem::offset_of!(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData)
+        .checked_add(protocol.ProtocolDataOffset as usize)?;
+    let data = response.get(offset..offset.checked_add(size_of::<NVME_HEALTH_INFO_LOG>())?)?;
+    if data.iter().all(|byte| *byte == 0) {
+        return None;
+    }
+    let log = unsafe {
+        data.as_ptr()
+            .cast::<NVME_HEALTH_INFO_LOG>()
+            .read_unaligned()
+    };
+    let temperature = u16::from_le_bytes(log.Temperature);
+    let bytes = |value| {
+        let units = u128::from_le_bytes(value);
+        (units != 0).then_some(())?;
+        units.checked_mul(512_000)?.try_into().ok()
+    };
+    Some(DiskTelemetry {
+        temperature: (temperature != 0).then_some(i32::from(temperature) - 273),
+        wear: Some(log.PercentageUsed),
+        power_on_hours: u128::from_le_bytes(log.PowerOnHours).try_into().ok(),
+        bytes_written: bytes(log.DataUnitWritten),
+        bytes_read: bytes(log.DataUnitRead),
+    })
 }
 
 pub fn disks() -> Result<Vec<Disk>> {
     let wmi = WMIConnection::with_namespace_path("ROOT\\Microsoft\\Windows\\Storage")?;
-    Ok(wmi.raw_query(
-        "SELECT FriendlyName, Size, HealthStatus, MediaType, BusType, FirmwareVersion FROM MSFT_PhysicalDisk",
-    )?)
+    let mut disks: Vec<Disk> = wmi.raw_query(
+        "SELECT FriendlyName, Size, HealthStatus, MediaType, BusType, FirmwareVersion, DeviceId, UniqueId FROM MSFT_PhysicalDisk",
+    )?;
+    if disks.iter().any(|disk| disk.bus_type == Some(17)) {
+        let endpoints: Vec<DiskEndpoint> = wmi
+            .raw_query("SELECT UniqueId, Size, Path FROM MSFT_Disk WHERE BusType=17")
+            .unwrap_or_default();
+        for disk in disks.iter_mut().filter(|disk| disk.bus_type == Some(17)) {
+            if let Some(id) = disk.unique_id.as_deref().filter(|id| !id.is_empty()) {
+                let mut matches = endpoints.iter().filter(|entry| {
+                    entry.unique_id.as_deref() == Some(id) && entry.size == Some(disk.size)
+                });
+                if let (Some(endpoint), None) = (matches.next(), matches.next()) {
+                    disk.telemetry = endpoint.path.as_deref().and_then(read_nvme);
+                }
+            }
+        }
+    }
+    if disks.iter().any(|disk| disk.telemetry.is_none()) {
+        let counters: Vec<ReliabilityCounter> = wmi.raw_query(
+            "SELECT DeviceId, Temperature, Wear, PowerOnHours FROM MSFT_StorageReliabilityCounter",
+        ).unwrap_or_default();
+        for disk in disks.iter_mut().filter(|disk| disk.telemetry.is_none()) {
+            if let Some(id) = disk.device_id.as_deref().filter(|id| !id.is_empty()) {
+                let mut matches = counters
+                    .iter()
+                    .filter(|counter| counter.device_id.as_deref() == Some(id));
+                if let (Some(counter), None) = (matches.next(), matches.next()) {
+                    disk.telemetry = Some(DiskTelemetry {
+                        temperature: counter.temperature.map(i32::from),
+                        wear: counter.wear,
+                        power_on_hours: counter.power_on_hours.map(u64::from),
+                        ..DiskTelemetry::default()
+                    });
+                }
+            }
+        }
+    }
+    Ok(disks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvme_health_checks_descriptor_and_converts_vendor_counters() {
+        let header = size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>();
+        let mut response = [0; size_of::<NvmeRequest>()];
+        for (index, value) in [
+            header as u32,
+            header as u32,
+            ProtocolTypeNvme as u32,
+            NVMeDataTypeLogPage as u32,
+            NVME_LOG_PAGE_HEALTH_INFO as u32,
+            0,
+            size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32,
+            size_of::<NVME_HEALTH_INFO_LOG>() as u32,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            response[index * 4..][..4].copy_from_slice(&value.to_le_bytes());
+        }
+        let log = &mut response[header..];
+        log[1..3].copy_from_slice(&307_u16.to_le_bytes());
+        log[5] = 15;
+        log[48..64].copy_from_slice(&3_u128.to_le_bytes());
+        log[128..144].copy_from_slice(&12_357_u128.to_le_bytes());
+
+        let result = parse_nvme(&response).unwrap();
+        assert_eq!(result.temperature, Some(34));
+        assert_eq!(result.wear, Some(15));
+        assert_eq!(result.bytes_written, Some(1_536_000));
+        assert_eq!(result.bytes_read, None);
+        assert_eq!(result.power_on_hours, Some(12_357));
+        assert!(parse_nvme(&response[..response.len() - 1]).is_none());
+        response[header..].fill(0);
+        assert!(parse_nvme(&response).is_none());
+        response[24..28].fill(0xff);
+        assert!(parse_nvme(&response).is_none());
+    }
 }

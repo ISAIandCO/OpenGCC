@@ -1,6 +1,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Extract')]
 param(
     [Parameter(ParameterSetName = 'Extract')][string]$Archive,
+    [Parameter(ParameterSetName = 'Extract')][switch]$DirectNotebook,
     [Parameter(ParameterSetName = 'Extract')][string]$SevenZip,
     [Parameter(ParameterSetName = 'Extract')][ValidatePattern('^[A-Za-z]{3}[0-9A-Fa-f]{4}$')][string]$PanelId,
     [Parameter(ParameterSetName = 'Extract')][switch]$SkipColor,
@@ -67,17 +68,13 @@ if ($PSCmdlet.ParameterSetName -ne 'Extract') {
         Write-Output 'An active Gigabyte ACPI WMI provider is already available.'
         return
     }
-    if ($null -ne $current -and $current -ne $destination) {
+    $legacyOemPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)) 'SysWOW64\acpimof.dll'
+    $staleLegacy = $current -eq $legacyOemPath -and -not (Test-Path -LiteralPath $legacyOemPath)
+    if ($null -ne $current -and $current -ne $destination -and -not $staleLegacy) {
         throw 'WmiAcpi already has a system-wide MOF path. The current registration was preserved.'
     }
-    $inputFile = (Resolve-Path -LiteralPath $InstallWmi).Path
-    Assert-Hash $inputFile $mofHash
-    if ((Get-AuthenticodeSignature -LiteralPath $inputFile).Status -ne 'Valid') {
-        throw 'The extracted MOF resource does not have a valid Authenticode signature.'
-    }
-
-    [IO.Directory]::CreateDirectory($managed) | Out-Null
     foreach ($directory in @((Split-Path -Parent $managed), $managed)) {
+        [IO.Directory]::CreateDirectory($directory) | Out-Null
         if ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Unexpected reparse point: $directory"
         }
@@ -88,8 +85,28 @@ if ($PSCmdlet.ParameterSetName -ne 'Extract') {
         }
         Assert-Hash $destination $mofHash
     } else {
-        Copy-Item -LiteralPath $inputFile -Destination $destination
-        Assert-Hash $destination $mofHash
+        $inputFile = (Resolve-Path -LiteralPath $InstallWmi).Path
+        $sourceStream = [IO.File]::Open($inputFile, 'Open', 'Read', 'Read')
+        try {
+            if ($sourceStream.Length -ne 33328 -or (Get-FileHash -InputStream $sourceStream -Algorithm SHA256).Hash -ne $mofHash) {
+                throw 'Unexpected SHA-256 for the extracted ACPI schema.'
+            }
+            $sourceStream.Position = 0
+            $staged = Join-Path $managed ('acpimof-' + [guid]::NewGuid().ToString('N') + '.dll')
+            try {
+                $outputStream = [IO.File]::Open($staged, 'CreateNew', 'Write', 'None')
+                try { $sourceStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
+                Assert-Hash $staged $mofHash
+                if ((Get-AuthenticodeSignature -LiteralPath $staged).Status -ne 'Valid') {
+                    throw 'The extracted MOF resource does not have a valid Authenticode signature.'
+                }
+                [IO.File]::Move($staged, $destination)
+            } finally {
+                [IO.File]::Delete($staged)
+            }
+        } finally {
+            $sourceStream.Dispose()
+        }
     }
     New-ItemProperty -Path $service -Name 'MofImagePath' -PropertyType ExpandString -Value $destination -Force | Out-Null
     Write-Output 'Reboot Windows, then use Recheck in OpenGCC.'
@@ -119,19 +136,37 @@ if (-not $PanelId -and -not $SkipColor) {
 }
 $localData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { throw 'LOCALAPPDATA is required.' }
 $root = Join-Path $localData 'OpenGCC'
+$hardwareDir = Join-Path $root "vendor/$version"
+$mof = Join-Path $hardwareDir 'acpimof.dll'
+if ($DirectNotebook -and -not $Archive -and (Test-Path -LiteralPath $mof -PathType Leaf) -and
+    (Get-FileHash -LiteralPath $mof -Algorithm SHA256).Hash -eq $mofHash) {
+    Write-Output "ACPI schema: $mof"
+    return
+}
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('OpenGCC-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($temp) | Out-Null
 try {
-    if (-not $Archive) {
-        $Archive = Join-Path $temp 'GCC.zip'
-        Invoke-WebRequest -UseBasicParsing -Uri "https://download.gigabyte.com/FileList/Utility/GCC_$version.zip" -OutFile $Archive
+    if ($DirectNotebook) {
+        $notebook = $Archive
+        if (-not $notebook) {
+            $notebook = Join-Path $temp $notebookName
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -UseBasicParsing -Uri "https://mb.download.gigabyte.com/FileList/Swhttp/LiveUpdate4/GCC/GBT_Notebook/$notebookName" `
+                -MaximumRedirection 0 -TimeoutSec 600 -OutFile $notebook
+        }
+        $notebook = (Resolve-Path -LiteralPath $notebook).Path
+    } else {
+        if (-not $Archive) {
+            $Archive = Join-Path $temp 'GCC.zip'
+            Invoke-WebRequest -UseBasicParsing -Uri "https://download.gigabyte.com/FileList/Utility/GCC_$version.zip" -OutFile $Archive
+        }
+        $Archive = (Resolve-Path -LiteralPath $Archive).Path
+        Assert-Hash $Archive $zipHash
+        Expand-Selected $Archive $temp @($outerName)
+        $outer = Join-Path $temp $outerName
+        Expand-Selected $outer $temp @($notebookName)
+        $notebook = Join-Path $temp $notebookName
     }
-    $Archive = (Resolve-Path -LiteralPath $Archive).Path
-    Assert-Hash $Archive $zipHash
-    Expand-Selected $Archive $temp @($outerName)
-    $outer = Join-Path $temp $outerName
-    Expand-Selected $outer $temp @($notebookName)
-    $notebook = Join-Path $temp $notebookName
     Assert-Hash $notebook $notebookHash
     $names = @('acpimof.dll')
     if ($PanelId -and -not $SkipColor) {
@@ -142,11 +177,6 @@ try {
     Expand-Selected $notebook $temp $names
     $source = Join-Path $temp 'acpimof.dll'
     Assert-Hash $source $mofHash
-    $hardwareDir = Join-Path $root "vendor/$version"
-    [IO.Directory]::CreateDirectory($hardwareDir) | Out-Null
-    $mof = Join-Path $hardwareDir 'acpimof.dll'
-    Copy-Item -LiteralPath $source -Destination $mof -Force
-    Write-Output "ACPI schema: $mof"
     if ($PanelId -and -not $SkipColor) {
         $profileSource = Join-Path $temp "color/15/$PanelId"
         $profiles = @(if (Test-Path -LiteralPath $profileSource) {
@@ -161,6 +191,9 @@ try {
             Write-Warning "The notebook package has no matching 15-inch color profiles for $PanelId."
         }
     }
+    [IO.Directory]::CreateDirectory($hardwareDir) | Out-Null
+    Copy-Item -LiteralPath $source -Destination $mof -Force
+    Write-Output "ACPI schema: $mof"
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force
 }

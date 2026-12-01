@@ -22,10 +22,11 @@ internal sealed partial class MainWindow
         modes.Children.Add(access);
         string[] modesInOrder = ["Normal", "Maximum", "Curve", "Gaming", "Eco"];
         var mode = Choices(T("Select mode", "Выбор режима"), modesInOrder.Select(ModeName));
+        var setMode = FollowSelection(mode, scenarioSetting: true);
         modes.Children.Add(mode);
         modes.Children.Add(ActionButton(T("Apply mode", "Применить режим"), () =>
             RunAsync("fan", modesInOrder[mode.SelectedIndex], sampleAfter: true),
-            () => CanWrite && mode.SelectedIndex >= 0 && (mode.SelectedIndex is not (1 or 2) || system.Number("source") == 1), true));
+            () => CanWrite && mode.SelectedIndex >= 0, true));
         mode.SelectionChanged += (_, _) => UpdateControls();
         modes.Children.Add(Text(T("Fn + Esc selects the next available mode.", "Fn + Esc включает следующий доступный режим.")));
 
@@ -65,7 +66,7 @@ internal sealed partial class MainWindow
             () => RunAsync("curveReset", null, data => curve = data), editable));
         editor.Children.Add(ActionButton(T("Apply curve", "Применить кривую"),
             () => RunAsync("curveSet", null, data => curve = data, sampleAfter: true),
-            () => CanWrite && curve.Flag("applicable") == true, true));
+            () => CanWrite && system.Number("source") == 1 && curve.Flag("applicable") == true, true));
         Pair(modes, editor);
 
         Task EditPointAsync(int index, double temp, double percent)
@@ -170,11 +171,12 @@ internal sealed partial class MainWindow
         };
         chart.PointerCaptureLost += (_, _) => { dragIndex = -1; DrawChart(); };
 
-        JsonElement previous = default;
+        string? previous = null;
         int? previousCpu = null;
         updatePage = () =>
         {
             active.Text = ModeName(telemetry.Text("mode"));
+            setMode(Array.IndexOf(modesInOrder, telemetry.Text("mode")));
             sensors.Text = $"CPU {Reading(telemetry, "cpu", " °C")}    GPU {Reading(telemetry, "gpu", " °C")}\n{FanReadings()}";
             access.Text = AccessStatus();
             var data = curve.Property("points");
@@ -183,9 +185,10 @@ internal sealed partial class MainWindow
                 : data.ValueKind == JsonValueKind.Array
                     ? T("Saved preview. Read the active firmware curve to edit it.", "Сохранённая кривая. Для правки считайте активную кривую из прошивки.")
                     : T("Read the active firmware curve to edit it.", "Считайте активную кривую из прошивки для редактирования.");
-            if (!curve.Equals(previous))
+            string? snapshot = curve.ValueKind == JsonValueKind.Object ? curve.GetRawText() : null;
+            if (snapshot != previous)
             {
-                previous = curve;
+                previous = snapshot;
                 points = data.ValueKind == JsonValueKind.Array
                     ? data.EnumerateArray().Select(item => (item[0].GetInt32(), item[1].GetInt32())).ToArray()
                     : [];

@@ -78,11 +78,33 @@ internal sealed partial class MainWindow
     private static NumberBox NumberBox(string label, int min, int max, int value) =>
         new() { Header = label, Minimum = min, Maximum = max, Value = value, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
 
+    private static Action<T> FollowReadback<T>(Func<T> read, Action<T> write, Func<int>? revision = null)
+    {
+        T previous = read();
+        int? applied = revision?.Invoke();
+        return value =>
+        {
+            var current = read();
+            int? latest = revision?.Invoke();
+            bool following = applied != latest || EqualityComparer<T>.Default.Equals(current, previous);
+            previous = value;
+            applied = latest;
+            if (following && !EqualityComparer<T>.Default.Equals(current, value)) write(value);
+        };
+    }
+
+    private Action<int> FollowSelection(ComboBox input, bool scenarioSetting = false) =>
+        FollowReadback(() => input.SelectedIndex, value => input.SelectedIndex = value, scenarioSetting ? () => scenarioRevision : null);
+
+    private Action<double> FollowNumber(NumberBox input, bool scenarioSetting = false) =>
+        FollowReadback(() => input.Value, value => input.Value = value, scenarioSetting ? () => scenarioRevision : null);
+
     private string Reading(JsonElement data, string prop, string unit = "") =>
         data.Number(prop) is { } value ? $"{value}{unit}" : "—";
 
     private void BuildGeneral()
     {
+        var updateScenarios = BuildScenarios();
         var power = Card(T("Power and charging", "Питание и зарядка"));
         var plan = Text();
         var profile = Choices(T("Windows power profile", "Профиль питания Windows"),
@@ -97,18 +119,18 @@ internal sealed partial class MainWindow
             NumberBox(T("Energy preference on battery (%)", "Оптимизация энергии от аккумулятора (%)"), 0, 100, 70)
         };
         foreach (var box in settings) custom.Children.Add(box);
-        bool profileEdited = false;
+        var setProfile = FollowSelection(profile, scenarioSetting: true);
+        var setPowerValues = settings.Select(box => FollowNumber(box, scenarioSetting: true)).ToArray();
         void FillProfile()
         {
             var values = system.Property("profile_values");
             if (values.ValueKind == JsonValueKind.Array)
-                for (int i = 0; i < settings.Length; i++) settings[i].Value = values[i].GetInt32();
+                for (int i = 0; i < settings.Length; i++) setPowerValues[i](values[i].GetInt32());
         }
         FillProfile();
         custom.Visibility = profile.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
         profile.SelectionChanged += (_, _) =>
         {
-            profileEdited = true;
             custom.Visibility = profile.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
         };
         power.Children.Add(plan);
@@ -118,11 +140,12 @@ internal sealed partial class MainWindow
         {
             if (profile.SelectedIndex < 0 || settings.Any(box => double.IsNaN(box.Value))) return;
             int[] values = profile.SelectedIndex == 3 ? settings.Select(box => (int)box.Value).ToArray() : PowerPresets[profile.SelectedIndex];
-            await RunAsync("power", values, data => { system = data; profileEdited = false; }, T("Power profile applied.", "Профиль питания применён."));
+            await RunAsync("power", values, data => system = data, T("Power profile applied.", "Профиль питания применён."));
         }, () => ready, true));
         power.Children.Add(ActionButton(T("Restore previous plan", "Вернуть прежний план"),
             () => RunAsync("powerRestore", null, data => system = data, T("Windows plan restored.", "План Windows восстановлен.")), () => ready));
         var charge = Choices(T("Charge limit", "Предел заряда"), ["60%", "80%", "100%"]);
+        var setCharge = FollowSelection(charge);
         var chargeNow = Text();
         availability.Add((charge, () => CanWrite && telemetry.Number("charge") is not null));
         power.Children.Add(charge);
@@ -133,26 +156,35 @@ internal sealed partial class MainWindow
         charge.SelectionChanged += (_, _) => UpdateControls();
 
         var screen = Card(T("Display and graphics", "Дисплей и графика"));
-        var temperatures = Choices(T("Color temperature", "Цветовая температура"), ["5800 K", "6000 K", "6500 K", "6800 K", T("Custom", "Пользовательская")], 2);
+        int[] temperaturePresets = [0, 5800, 6000, 6500, 6800];
+        var temperatures = Choices(T("Color temperature", "Цветовая температура"),
+            [T("Original color", "Исходный цвет"), "5800 K", "6000 K", "6500 K", "6800 K", T("Custom", "Пользовательская")]);
         var customTemperature = NumberBox(T("White point (K)", "Точка белого (К)"), 5500, 7500, 6500);
+        var setTemperature = FollowSelection(temperatures, scenarioSetting: true);
+        var setCustomTemperature = FollowNumber(customTemperature, scenarioSetting: true);
         customTemperature.Visibility = Visibility.Collapsed;
-        temperatures.SelectionChanged += (_, _) => customTemperature.Visibility = temperatures.SelectedIndex == 4 ? Visibility.Visible : Visibility.Collapsed;
+        temperatures.SelectionChanged += (_, _) =>
+        {
+            customTemperature.Visibility = temperatures.SelectedIndex == temperaturePresets.Length ? Visibility.Visible : Visibility.Collapsed;
+            UpdateControls();
+        };
         var currentTemperature = Text();
         screen.Children.Add(currentTemperature);
         screen.Children.Add(temperatures);
         screen.Children.Add(customTemperature);
         screen.Children.Add(ActionButton(T("Apply temperature", "Применить температуру"), () =>
         {
-            int[] presets = [5800, 6000, 6500, 6800];
-            var kelvin = temperatures.SelectedIndex == 4 ? customTemperature.Value : presets[Math.Max(0, temperatures.SelectedIndex)];
+            if (temperatures.SelectedIndex < 0) return Task.CompletedTask;
+            var kelvin = temperatures.SelectedIndex == temperaturePresets.Length ? customTemperature.Value : temperaturePresets[temperatures.SelectedIndex];
             return double.IsFinite(kelvin) ? RunAsync("temperature", (int)kelvin, data => system = data) : Task.CompletedTask;
-        }, () => ready));
+        }, () => ready && temperatures.SelectedIndex >= 0));
         screen.Children.Add(ActionButton(T("Restore original color", "Восстановить исходный цвет"),
             () => RunAsync("temperature", 0, data => system = data), () => ready));
         var boost = new ComboBox { Header = "AI GPU Boost", HorizontalAlignment = HorizontalAlignment.Stretch };
         boost.Items.Add(new ComboBoxItem { Content = "GIGABYTE AI GPU Boost", IsEnabled = false });
         boost.Items.Add(new ComboBoxItem { Content = "NVIDIA Dynamic Boost" });
         boost.Items.Add(new ComboBoxItem { Content = T("Off", "Выкл.") });
+        var setBoost = FollowSelection(boost, scenarioSetting: true);
         var boostNow = Text();
         availability.Add((boost, () => CanWrite && telemetry.Flag("boost") is not null));
         screen.Children.Add(boost);
@@ -163,14 +195,16 @@ internal sealed partial class MainWindow
             () => CanWrite && telemetry.Flag("boost") is not null && boost.SelectedIndex is 1 or 2));
         boost.SelectionChanged += (_, _) => UpdateControls();
         screen.Children.Add(ActionButton(T("Windows graphics settings", "Настройки графики Windows"), () => OpenSettingsAsync("ms-settings:display-advancedgraphics")));
-        if (machine.Flag("target") == true)
-            screen.Children.Add(ActionButton(T("NVIDIA Control Panel", "Панель управления NVIDIA"), () => OpenSettingsAsync(
-                @"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel")));
+        var nvidiaPanel = ActionButton(T("NVIDIA Control Panel", "Панель управления NVIDIA"), () => OpenSettingsAsync(
+            @"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel"));
+        screen.Children.Add(nvidiaPanel);
         Pair(power, screen);
 
         var audio = Card(T("Display brightness and audio", "Яркость дисплея и звук"));
         var brightness = NumberBox(T("Brightness (%)", "Яркость (%)"), 0, 100, devices.Number("brightness") ?? 0);
         var volume = NumberBox(T("Volume (%)", "Громкость (%)"), 0, 100, devices.Number("volume") ?? 0);
+        var setBrightness = FollowNumber(brightness);
+        var setVolume = FollowNumber(volume);
         var observed = Text();
         audio.Children.Add(observed);
         audio.Children.Add(brightness);
@@ -195,26 +229,33 @@ internal sealed partial class MainWindow
         radios.Children.Add(bluetooth);
         radios.Children.Add(ActionButton(T("Bluetooth settings", "Настройки Bluetooth"), () => OpenSettingsAsync("ms-settings:bluetooth")));
         Pair(audio, radios);
-        JsonElement lastDevices = default;
         updatePage = () =>
         {
+            updateScenarios();
             plan.Text = T("Active plan", "Активный план") + " · " + (system.Text("plan") ?? "—");
-            if (!profileEdited && custom.Visibility == Visibility.Collapsed) FillProfile();
+            setProfile(system.Number("profile") ?? 0);
+            FillProfile();
             chargeNow.Text = T("Firmware limit", "Предел в прошивке") + " · " + Reading(telemetry, "charge", "%");
-            currentTemperature.Text = system.Number("temperature") switch
+            setCharge(telemetry.Number("charge") switch { 60 => 0, 80 => 1, 100 => 2, _ => -1 });
+            int? kelvin = system.Number("temperature");
+            currentTemperature.Text = kelvin switch
             {
                 0 => T("Original color", "Исходный цвет"),
-                int kelvin => $"{kelvin} K",
+                int value => $"{value} K",
                 _ => T("Color setting unavailable", "Настройка цвета недоступна")
             };
-            boostNow.Text = "NVIDIA Dynamic Boost · " + FlagLabel(telemetry.Flag("boost"));
-            observed.Text = $"{T("Brightness", "Яркость")} {Reading(devices, "brightness", "%")}    {T("Volume", "Громкость")} {Reading(devices, "volume", "%")}";
-            if (!devices.Equals(lastDevices))
+            if (kelvin is int actual)
             {
-                lastDevices = devices;
-                if (devices.Number("brightness") is { } currentBrightness) brightness.Value = currentBrightness;
-                if (devices.Number("volume") is { } currentVolume) volume.Value = currentVolume;
+                int preset = Array.IndexOf(temperaturePresets, actual);
+                if (preset < 0) setCustomTemperature(actual);
+                setTemperature(preset < 0 ? temperaturePresets.Length : preset);
             }
+            boostNow.Text = "NVIDIA Dynamic Boost · " + FlagLabel(telemetry.Flag("boost"));
+            setBoost(telemetry.Flag("boost") switch { true => 1, false => 2, _ => -1 });
+            nvidiaPanel.Visibility = machine.Flag("target") == true ? Visibility.Visible : Visibility.Collapsed;
+            observed.Text = $"{T("Brightness", "Яркость")} {Reading(devices, "brightness", "%")}    {T("Volume", "Громкость")} {Reading(devices, "volume", "%")}";
+            if (devices.Number("brightness") is { } currentBrightness) setBrightness(currentBrightness);
+            if (devices.Number("volume") is { } currentVolume) setVolume(currentVolume);
             mute.Content = devices.Flag("muted") == true ? T("Unmute", "Включить звук") : T("Mute", "Выключить звук");
             wifi.Content = "Wi-Fi · " + FlagLabel(devices.Flag("wifi"));
             bluetooth.Content = "Bluetooth · " + FlagLabel(devices.Flag("bluetooth"));
@@ -269,30 +310,28 @@ internal sealed partial class MainWindow
     {
         var panel = Card(T("Keyboard backlight", "Подсветка клавиатуры"));
         var details = Text();
-        var level = Choices(T("Brightness", "Яркость"), [T("Off", "Выкл."), T("Low", "Низкая"), T("High", "Высокая")]);
+        var level = NumberBox(T("Brightness (%)", "Яркость (%)"), 0, 100, lighting.Number("brightness") ?? 0);
         var color = Choices(T("Static color", "Постоянный цвет"),
             [T("White", "Белый"), T("Red", "Красный"), T("Green", "Зелёный"), T("Blue", "Синий"), T("Amber", "Янтарный")]);
+        var setLevel = FollowNumber(level, scenarioSetting: true);
+        var setColor = FollowSelection(color);
         availability.Add((level, () => CanWrite && lighting.ValueKind == JsonValueKind.Object));
         availability.Add((color, () => CanWrite && lighting.Flag("rgb") == true));
         panel.Children.Add(details);
         panel.Children.Add(level);
         panel.Children.Add(color);
         panel.Children.Add(ActionButton(T("Apply lighting", "Применить подсветку"),
-            () => RunAsync("lightSet", new int?[] { level.SelectedIndex, lighting.Flag("rgb") == true && color.SelectedIndex >= 0 ? color.SelectedIndex : null },
-                data => lighting = data), () => CanWrite && lighting.ValueKind == JsonValueKind.Object && level.SelectedIndex >= 0, true));
-        level.SelectionChanged += (_, _) => UpdateControls();
-        var previous = default(JsonElement);
+            () => RunAsync("lightSet", new int?[] { (int)level.Value, lighting.Flag("rgb") == true && color.SelectedIndex >= 0 ? color.SelectedIndex : null },
+                data => { lighting = data; if (lighting.Number("brightness") is int percent) level.Value = percent; }),
+            () => CanWrite && lighting.ValueKind == JsonValueKind.Object && double.IsFinite(level.Value), true));
+        level.ValueChanged += (_, _) => UpdateControls();
         updatePage = () =>
         {
             details.Text = lighting.ValueKind == JsonValueKind.Object
-                ? T("Current brightness", "Текущая яркость") + " · " + (level.Items[lighting.Number("brightness") is int index and >= 0 and <= 2 ? index : 0])
+                ? T("Current brightness", "Текущая яркость") + " · " + Reading(lighting, "brightness", "%")
                 : T("No supported keyboard lighting controller was detected.", "Поддерживаемый контроллер подсветки не обнаружен.");
-            if (!lighting.Equals(previous))
-            {
-                previous = lighting;
-                level.SelectedIndex = lighting.Number("brightness") is int brightness and >= 0 and <= 2 ? brightness : -1;
-                color.SelectedIndex = lighting.Number("palette") is int entry and >= 0 and <= 4 ? entry : -1;
-            }
+            if (lighting.Number("brightness") is int brightness) setLevel(brightness);
+            setColor(lighting.Number("palette") is int entry and >= 0 and <= 4 ? entry : -1);
         };
         body.Children.Add(panel);
     }
@@ -329,6 +368,20 @@ internal sealed partial class MainWindow
                 var details = new[] { type, bus, size, health, string.IsNullOrWhiteSpace(firmware) ? null : $"FW {firmware}" };
                 list.Children.Add(Text(disk.Text("name") ?? T("Unnamed drive", "Накопитель"), 16));
                 list.Children.Add(Text(string.Join("   /   ", details.OfType<string>())));
+                var counters = new List<string>();
+                if (disk.Number("wear") is int wear)
+                    counters.Add($"{T("Estimated life remaining", "Остаток ресурса (оценка)")} · {Math.Max(0, 100 - wear)}%");
+                else if (type == "SSD" || bus == "NVMe")
+                    counters.Add(T("Estimated life remaining · —", "Остаток ресурса (оценка) · —"));
+                if (disk.Number("temperature") is int celsius)
+                    counters.Add($"{T("Temperature", "Температура")} · {celsius} °C");
+                if (disk.Property("power_on_hours") is { ValueKind: JsonValueKind.Number } hours && hours.TryGetUInt64(out ulong time))
+                    counters.Add($"{T("Power-on time", "Наработка")} · {time:N0} {T("h", "ч")}");
+                if (disk.Property("bytes_written") is { ValueKind: JsonValueKind.Number } write && write.TryGetUInt64(out ulong written))
+                    counters.Add($"{T("Written", "Записано")} · {written / 1_000_000_000_000d:N2} {T("TB", "ТБ")}");
+                if (disk.Property("bytes_read") is { ValueKind: JsonValueKind.Number } read && read.TryGetUInt64(out ulong readBytes))
+                    counters.Add($"{T("Read", "Прочитано")} · {readBytes / 1_000_000_000_000d:N2} {T("TB", "ТБ")}");
+                if (counters.Count > 0) list.Children.Add(Text(string.Join("   /   ", counters)));
             }
         };
         panel.Children.Add(ActionButton(T("Refresh", "Обновить"), () => RunAsync("disks", null, data => disks = data), () => ready));
@@ -353,6 +406,7 @@ internal sealed partial class MainWindow
             russian = language.SelectedIndex == 1;
             SaveSetting("Russian", russian ? 1 : 0);
             tray?.SetLabels(T("Open", "Открыть"), T("Exit", "Выход"));
+            pages.Clear();
             BuildNavigation();
             Render();
         };
@@ -371,14 +425,24 @@ internal sealed partial class MainWindow
         firmware.Children.Add(detail);
         firmware.Children.Add(ActionButton(T("Check access again", "Проверить доступ ещё раз"),
             async () => { await RunAsync("probe", null, data => machine = data); await RefreshAsync(); }, () => ready));
-        var elevate = ActionButton(T("Restart as administrator", "Перезапустить от имени администратора"), async () =>
+        var refreshComponentSetup = AddComponentSetup(firmware);
+        var elevate = ActionButton(T("Allow firmware access for this session", "Разрешить доступ к прошивке на этот сеанс"), () => RunExclusiveAsync(async () =>
         {
-            var process = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
-            process.ArgumentList.Add("--wait-for");
-            process.ArgumentList.Add(Environment.ProcessId.ToString());
-            using var elevated = Process.Start(process);
-            if (elevated is not null) await ExitAsync();
-        });
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var sid = identity.User?.Value ?? throw new InvalidOperationException("Windows could not identify this user.");
+            var nonce = System.Security.Cryptography.RandomNumberGenerator.GetHexString(64);
+            var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "OpenGCC.Backend.exe"))
+            {
+                UseShellExecute = true,
+                Verb = "runas"
+            };
+            start.ArgumentList.Add("--hardware-helper");
+            start.ArgumentList.Add(sid);
+            start.ArgumentList.Add(nonce);
+            using var helper = Process.Start(start) ?? throw new InvalidOperationException("The hardware session did not start.");
+            machine = await backend.CallAsync("helperConnect", new object[] { helper.Id, nonce });
+            system = (await backend.CallAsync("state")).Property("system");
+        }, sampleAfter: true), () => ready && NeedsElevation && system.Text("conflict") is null);
         firmware.Children.Add(elevate);
         firmware.Children.Add(ActionButton(T("Enable hardware control", "Включить управление оборудованием"),
             () => RunAsync("hardwareAccess", true, data => system = data),
@@ -389,6 +453,7 @@ internal sealed partial class MainWindow
         updatePage = () =>
         {
             detail.Text = AccessStatus();
+            refreshComponentSetup();
             elevate.Visibility = NeedsElevation ? Visibility.Visible : Visibility.Collapsed;
         };
     }
