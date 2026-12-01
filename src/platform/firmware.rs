@@ -215,6 +215,41 @@ impl Mode {
         }
     }
 }
+
+enum FanRequest {
+    Select(Mode),
+    EditCurve(Curve),
+    Cycle,
+}
+
+impl FanRequest {
+    fn resolve(
+        self,
+        current: Mode,
+        on_ac: bool,
+        read_curve: impl FnOnce() -> Result<Curve>,
+    ) -> Result<(Mode, Option<Curve>)> {
+        match self {
+            Self::Select(mode) => {
+                if mode == Mode::Curve && on_ac && !can_activate_curve(&read_curve()?) {
+                    return Err(io::Error::other(
+                        "Stored curve does not meet the safe cooling limits",
+                    )
+                    .into());
+                }
+                Ok((mode, None))
+            }
+            Self::EditCurve(curve) => Ok((Mode::Curve, Some(curve))),
+            Self::Cycle => {
+                let valid_curve = on_ac
+                    && matches!(current, Mode::Maximum | Mode::Fixed)
+                    && read_curve().is_ok_and(|curve| can_activate_curve(&curve));
+                Ok((current.next_for_hotkey(on_ac, valid_curve), None))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FanState {
     auto: u16,
@@ -388,7 +423,7 @@ impl Firmware {
         Ok(())
     }
 
-    fn change_fan(&self, mode: Mode, curve: Option<Curve>) -> Result<()> {
+    fn change_fan(&self, request: FanRequest) -> Result<Mode> {
         self.authorize()?;
         self.writer()?.needs(&[
             "SetFixedFanStatus",
@@ -396,15 +431,17 @@ impl Firmware {
             "SetAutoFanStatus",
             "SetNvThermalTarget",
         ])?;
+        let on_ac = matches!(power::supply(), Some((1, _)));
+        let old = self.fan_state()?.mode();
+        let (mode, curve) = request.resolve(old, on_ac, || self.read_curve())?;
         if mode == Mode::Maximum {
             self.writer()?
                 .needs(&["SetFixedFanSpeed", "SetGPUFanDuty"])?;
         }
         let requires_ac = matches!(mode, Mode::Maximum | Mode::Curve);
-        if requires_ac && !matches!(power::supply(), Some((1, _))) {
+        if requires_ac && !on_ac {
             return Err(io::Error::other("This cooling mode requires AC power").into());
         }
-        let old = self.fan_state()?.mode();
         if old == Mode::Other && mode != Mode::Normal {
             return Err(
                 io::Error::other("Unrecognized fan mode; select Normal in GCC first").into(),
@@ -419,20 +456,16 @@ impl Firmware {
                 }
                 Some(existing)
             }
-            None if mode == Mode::Curve => {
-                let current = self.read_curve()?;
-                if !can_activate_curve(&current) {
-                    return Err(io::Error::other(
-                        "Stored curve does not meet the safe cooling limits",
-                    )
-                    .into());
-                }
-                None
-            }
             None => None,
         };
         settings::write_num("FanRestorePending", 1)?;
         let result = (|| {
+            if requires_ac && !matches!(power::supply(), Some((1, _))) {
+                return Err(io::Error::other(
+                    "AC power was removed before switching cooling modes",
+                )
+                .into());
+            }
             if let (Some(proposed), Some(existing)) = (curve, previous_table) {
                 self.set_flags(Mode::Normal)?;
                 self.write_curve(existing, proposed)?;
@@ -469,20 +502,7 @@ impl Firmware {
             })?;
             return Err(failure);
         }
-        Ok(())
-    }
-
-    fn cycle_fan(&self) -> Result<Mode> {
-        let current = self.fan_state()?.mode();
-        let on_ac = matches!(power::supply(), Some((1, _)));
-        let validated_curve = on_ac
-            && matches!(current, Mode::Maximum | Mode::Fixed)
-            && self
-                .read_curve()
-                .is_ok_and(|curve| can_activate_curve(&curve));
-        let next = current.next_for_hotkey(on_ac, validated_curve);
-        self.change_fan(next, None)?;
-        Ok(next)
+        Ok(mode)
     }
 
     fn read_curve(&self) -> Result<Curve> {
@@ -900,7 +920,7 @@ fn handle(
                 f.authorize()?;
                 ensure_watcher(watcher)?;
             }
-            f.change_fan(mode, curve)?;
+            f.change_fan(curve.map_or(FanRequest::Select(mode), FanRequest::EditCurve))?;
             if let Some(curve) = curve {
                 let bytes: Vec<_> = curve
                     .into_iter()
@@ -913,7 +933,7 @@ fn handle(
         Command::FanKey => {
             f.authorize()?;
             ensure_watcher(watcher)?;
-            return Ok(Reply::FanKey(f.cycle_fan()?));
+            return Ok(Reply::FanKey(f.change_fan(FanRequest::Cycle)?));
         }
         Command::Boost(enabled) => f.change_boost(enabled)?,
         Command::Charge(percent) => f.charge_limit(percent)?,
@@ -960,5 +980,36 @@ mod tests {
         assert_eq!(Mode::Normal.next_for_hotkey(false, true), Mode::Eco);
         assert_eq!(Mode::Eco.next_for_hotkey(false, true), Mode::Normal);
         assert_eq!(Mode::Fixed.next_for_hotkey(false, true), Mode::Normal);
+    }
+
+    #[test]
+    fn curve_activation_checks_one_live_table() {
+        let mut curve = Curve::default();
+        curve[0] = FanPoint {
+            temperature: 19,
+            duty: 0,
+        };
+        curve[1] = FanPoint {
+            temperature: 75,
+            duty: 226,
+        };
+        let mut reads = 0;
+        let read = || {
+            reads += 1;
+            Ok(curve)
+        };
+        assert_eq!(
+            FanRequest::Cycle
+                .resolve(Mode::Maximum, true, read)
+                .unwrap(),
+            (Mode::Curve, None)
+        );
+        assert_eq!(reads, 1);
+        assert_eq!(
+            FanRequest::Cycle
+                .resolve(Mode::Maximum, false, || panic!("EC table read on battery"))
+                .unwrap(),
+            (Mode::Normal, None)
+        );
     }
 }

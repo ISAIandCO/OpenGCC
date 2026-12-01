@@ -5,6 +5,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Win32;
 using Windows.Graphics;
 
@@ -14,6 +15,7 @@ internal sealed partial class MainWindow : Window
 {
     private enum Page { General, Monitoring, Cooling, Lighting, Storage, Settings }
 
+    private static readonly string IconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "OpenGCC.ico");
     private readonly bool smoke;
     private readonly Backend backend = new();
     private readonly Grid root = new();
@@ -37,6 +39,7 @@ internal sealed partial class MainWindow : Window
         this.smoke = smoke;
         russian = ReadSetting("Russian") is int saved ? saved == 1 : CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
         Title = "OpenGCC";
+        AppWindow.SetIcon(IconPath);
         SystemBackdrop = new MicaBackdrop();
         AppWindow.Resize(new SizeInt32(1120, 800));
         AppWindow.Closing += (sender, args) =>
@@ -71,15 +74,54 @@ internal sealed partial class MainWindow : Window
                 if (ready) _ = RefreshAsync();
             }
         };
+        TitleBar? chrome = null;
+        if (AppWindowTitleBar.IsCustomizationSupported())
+        {
+            chrome = new TitleBar
+            {
+                Title = Title,
+                IsPaneToggleButtonVisible = true,
+                IconSource = new ImageIconSource
+                {
+                    ImageSource = new BitmapImage(new Uri("ms-appx:///Assets/OpenGCC.png"))
+                }
+            };
+            chrome.PaneToggleRequested += (_, _) => navigation.IsPaneOpen = !navigation.IsPaneOpen;
+            navigation.IsPaneToggleButtonVisible = false;
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition());
+            root.Children.Add(chrome);
+            Grid.SetRow(navigation, 1);
+        }
         root.Children.Add(navigation);
         Content = root;
+        if (chrome is not null)
+        {
+            ExtendsContentIntoTitleBar = true;
+            SetTitleBar(chrome);
+            AppWindow.TitleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+            AppWindow.TitleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+            root.ActualThemeChanged += (_, _) => SyncTitleBarTheme();
+        }
         root.RequestedTheme = ReadSetting("Theme") switch { 1 => ElementTheme.Light, 2 => ElementTheme.Dark, _ => ElementTheme.Default };
+        SyncTitleBarTheme();
         timer = DispatcherQueue.CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(2);
         timer.Tick += async (_, _) => await SampleAsync();
         backend.Notification += (kind, data) => DispatcherQueue.TryEnqueue(() => OnBackend(kind, data));
         BuildNavigation();
         Render();
+    }
+
+    private void SyncTitleBarTheme()
+    {
+        if (ExtendsContentIntoTitleBar)
+            AppWindow.TitleBar.PreferredTheme = root.ActualTheme switch
+            {
+                ElementTheme.Light => TitleBarTheme.Light,
+                ElementTheme.Dark => TitleBarTheme.Dark,
+                _ => TitleBarTheme.UseDefaultAppMode
+            };
     }
 
     private string T(string english, string ru) => russian ? ru : english;
@@ -113,7 +155,7 @@ internal sealed partial class MainWindow : Window
     {
         if (!smoke)
         {
-            tray = new TrayIcon(WinRT.Interop.WindowNative.GetWindowHandle(this), ShowWindow, () => _ = ExitAsync(),
+            tray = new TrayIcon(WinRT.Interop.WindowNative.GetWindowHandle(this), IconPath, ShowWindow, () => _ = ExitAsync(),
                 T("Open", "Открыть"), T("Exit", "Выход"));
             if (!tray.Connected)
             {

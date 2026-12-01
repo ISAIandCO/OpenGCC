@@ -13,6 +13,8 @@ internal sealed class TrayIcon : IDisposable
     private const uint Select = 0x0400, KeySelect = 0x0401;
     private const uint MenuRightButton = 0x0002, MenuReturnCommand = 0x0100;
     private const uint IconFlags = 0x01 | 0x02 | 0x04 | 0x80;
+    private const uint ImageIcon = 1, LoadFromFile = 0x10;
+    private const int SmallIconWidth = 49, SmallIconHeight = 50;
 
     private readonly DispatcherQueue dispatcher = DispatcherQueue.GetForCurrentThread();
     private readonly nint window;
@@ -21,11 +23,12 @@ internal sealed class TrayIcon : IDisposable
     private readonly uint taskbarCreated;
     private string openLabel, exitLabel;
     private bool subclassed, version4;
+    private nint loadedIcon;
     private NotifyIconData data;
 
     public bool Connected { get; private set; }
 
-    public TrayIcon(nint window, Action open, Action exit, string openLabel, string exitLabel)
+    public TrayIcon(nint window, string iconPath, Action open, Action exit, string openLabel, string exitLabel)
     {
         this.window = window;
         this.open = open;
@@ -34,11 +37,12 @@ internal sealed class TrayIcon : IDisposable
         this.exitLabel = exitLabel;
         procedure = Receive;
         taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+        loadedIcon = LoadImage(0, iconPath, ImageIcon, GetSystemMetrics(SmallIconWidth), GetSystemMetrics(SmallIconHeight), LoadFromFile);
         data = new NotifyIconData
         {
             Size = (uint)Marshal.SizeOf<NotifyIconData>(), Window = window, Id = IconId,
             Flags = IconFlags, CallbackMessage = NotifyMessage,
-            Icon = LoadIcon(0, 32512), Tip = "OpenGCC", Info = "", InfoTitle = ""
+            Icon = loadedIcon != 0 ? loadedIcon : LoadIcon(0, 32512), Tip = "OpenGCC", Info = "", InfoTitle = ""
         };
         subclassed = SetWindowSubclass(window, procedure, IconId, 0);
         if (subclassed) AddIcon();
@@ -92,10 +96,17 @@ internal sealed class TrayIcon : IDisposable
 
     public void Dispose()
     {
-        if (!subclassed) return;
-        if (Connected) Shell_NotifyIcon(Delete, ref data);
-        RemoveWindowSubclass(window, procedure, IconId);
-        Connected = subclassed = false;
+        if (subclassed)
+        {
+            if (Connected) Shell_NotifyIcon(Delete, ref data);
+            RemoveWindowSubclass(window, procedure, IconId);
+            Connected = subclassed = false;
+        }
+        if (loadedIcon != 0)
+        {
+            DestroyIcon(loadedIcon);
+            loadedIcon = 0;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -125,6 +136,9 @@ internal sealed class TrayIcon : IDisposable
     [DllImport("shell32.dll", EntryPoint = "Shell_NotifyIconW")] private static extern bool Shell_NotifyIcon(uint message, ref NotifyIconData data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll", EntryPoint = "LoadIconW")] private static extern nint LoadIcon(nint instance, nint name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint LoadImage(nint instance, string path, uint type, int width, int height, uint flags);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern bool DestroyIcon(nint icon);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern nint CreatePopupMenu();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(nint menu, uint flags, nuint id, string label);

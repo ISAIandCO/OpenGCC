@@ -149,14 +149,18 @@ internal sealed partial class MainWindow
         }, () => ready));
         screen.Children.Add(ActionButton(T("Restore original color", "Восстановить исходный цвет"),
             () => RunAsync("temperature", 0, data => system = data), () => ready));
-        var boost = Choices("NVIDIA Dynamic Boost", [T("Disabled", "Выключено"), T("Enabled", "Включено")]);
+        var boost = new ComboBox { Header = "AI GPU Boost", HorizontalAlignment = HorizontalAlignment.Stretch };
+        boost.Items.Add(new ComboBoxItem { Content = "GIGABYTE AI GPU Boost", IsEnabled = false });
+        boost.Items.Add(new ComboBoxItem { Content = "NVIDIA Dynamic Boost" });
+        boost.Items.Add(new ComboBoxItem { Content = T("Off", "Выкл.") });
         var boostNow = Text();
         availability.Add((boost, () => CanWrite && telemetry.Flag("boost") is not null));
         screen.Children.Add(boost);
+        screen.Children.Add(Text(T("GIGABYTE AI GPU Boost is managed by GCC profiles.", "Режимом GIGABYTE AI GPU Boost управляют профили GCC.")));
         screen.Children.Add(boostNow);
         screen.Children.Add(ActionButton(T("Apply boost setting", "Применить режим ускорения"),
             () => RunAsync("boost", boost.SelectedIndex == 1, sampleAfter: true),
-            () => CanWrite && telemetry.Flag("boost") is not null && boost.SelectedIndex >= 0));
+            () => CanWrite && telemetry.Flag("boost") is not null && boost.SelectedIndex is 1 or 2));
         boost.SelectionChanged += (_, _) => UpdateControls();
         screen.Children.Add(ActionButton(T("Windows graphics settings", "Настройки графики Windows"), () => OpenSettingsAsync("ms-settings:display-advancedgraphics")));
         if (machine.Flag("target") == true)
@@ -203,7 +207,7 @@ internal sealed partial class MainWindow
                 int kelvin => $"{kelvin} K",
                 _ => T("Color setting unavailable", "Настройка цвета недоступна")
             };
-            boostNow.Text = T("Firmware setting", "Настройка прошивки") + " · " + FlagLabel(telemetry.Flag("boost"));
+            boostNow.Text = "NVIDIA Dynamic Boost · " + FlagLabel(telemetry.Flag("boost"));
             observed.Text = $"{T("Brightness", "Яркость")} {Reading(devices, "brightness", "%")}    {T("Volume", "Громкость")} {Reading(devices, "volume", "%")}";
             if (!devices.Equals(lastDevices))
             {
