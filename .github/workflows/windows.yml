@@ -31,7 +31,15 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --locked --release
+      - run: cargo rustc --locked --release -- -C link-arg=/DEBUG:NONE
+      - name: Verify identical release binaries from independent build directories
+        shell: pwsh
+        run: |
+          cargo rustc --locked --release --target-dir target/rebuild -- -C link-arg=/DEBUG:NONE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $original = (Get-FileHash target/release/OpenGCC.exe).Hash
+          $rebuilt = (Get-FileHash target/rebuild/release/OpenGCC.exe).Hash
+          if ($original -ne $rebuilt) { throw 'Independent release builds produced different executable hashes.' }
       - name: Launch native GUI and verify exit
         shell: pwsh
         run: |
