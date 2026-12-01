@@ -86,7 +86,7 @@ pub fn raw(input: LPARAM) -> Option<Hotkey> {
     let hid = unsafe { device.Anonymous.hid };
     if !USAGES.contains(&(hid.usUsagePage, hid.usUsage))
         || !matches!(hid.dwVendorId, 0x1044 | 0x0414)
-        || !matches!(hid.dwProductId, 0x7a38..=0x7a3b | 0x7a3f..=0x7a41 | 0x7a44..=0x7a45 | 0x7a5a | 0x8000..=0x8009 | 0x8100..=0x8107)
+        || !matches!(hid.dwProductId, 0x7a38..=0x7a41 | 0x7a44..=0x7a45 | 0x7a5a | 0x8000..=0x8009 | 0x8100..=0x8107)
     {
         return None;
     }

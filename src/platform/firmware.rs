@@ -16,8 +16,9 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use wmi::{IWbemClassWrapper, Variant, WMIConnection};
 
-use super::{INSTANCE_MUTEX, WM_WORK, power, settings};
-use crate::model::{Curve, FanPoint, MAX_DUTY, POINTS, curve_len, exact_model, safe_curve};
+use super::devices::{self, DeviceAction, Devices, Disk};
+use super::{INSTANCE_MUTEX, WM_WORK, lighting, power, settings};
+use crate::model::{Curve, FanPoint, MAX_DUTY, POINTS, curve_len, safe_curve, supported_model};
 
 const GET: &str = "GB_WMIACPI_Get";
 const SET: &str = "GB_WMIACPI_Set";
@@ -34,6 +35,29 @@ struct Machine {
 struct Bios {
     #[serde(rename = "SMBIOSBIOSVersion")]
     version: String,
+}
+
+#[derive(Deserialize)]
+struct Processor {
+    #[serde(rename = "Name")]
+    name: String,
+}
+
+struct Identity {
+    machine: Machine,
+    bios: String,
+    cpu: String,
+}
+
+impl Identity {
+    fn target(&self) -> bool {
+        supported_model(
+            &self.machine.manufacturer,
+            &self.machine.model,
+            &self.bios,
+            &self.cpu,
+        )
+    }
 }
 
 struct Binding {
@@ -159,6 +183,7 @@ pub enum Mode {
     Eco,
     Maximum,
     Curve,
+    Fixed,
     Other,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +202,7 @@ impl FanState {
             (1, 0, 0, 0, _) => Mode::Gaming,
             (0, 0, 0, 1, _) => Mode::Eco,
             (0, 1, 1, 0, duty) if duty == u16::from(MAX_DUTY) => Mode::Maximum,
+            (0, 1, 1, 0, duty) if duty < u16::from(MAX_DUTY) => Mode::Fixed,
             (0, 1, 0, 0, _) => Mode::Curve,
             _ => Mode::Other,
         }
@@ -187,6 +213,7 @@ struct Firmware {
     wmi: WMIConnection,
     get: Binding,
     set: Option<Binding>,
+    write_error: Option<String>,
     before_max: Mode,
 }
 
@@ -194,11 +221,13 @@ impl Firmware {
     fn connect() -> Result<Self> {
         let wmi = WMIConnection::with_namespace_path("ROOT\\WMI")?;
         let get = Binding::new(&wmi, GET)?;
-        let set = Binding::new(&wmi, SET).ok();
+        let set = Binding::new(&wmi, SET);
+        let write_error = set.as_ref().err().map(ToString::to_string);
         Ok(Self {
             wmi,
             get,
-            set,
+            set: set.ok(),
+            write_error,
             before_max: Mode::Normal,
         })
     }
@@ -335,7 +364,7 @@ impl Firmware {
             return Err(io::Error::other("This cooling mode requires AC power").into());
         }
         let old = self.fan_state()?.mode();
-        if old == Mode::Other {
+        if old == Mode::Other && mode != Mode::Normal {
             return Err(
                 io::Error::other("Unrecognized fan mode; select Normal in GCC first").into(),
             );
@@ -396,7 +425,11 @@ impl Firmware {
         if current == Mode::Maximum {
             self.change_fan(self.before_max, None)
         } else {
-            self.before_max = current;
+            self.before_max = if matches!(current, Mode::Fixed | Mode::Other) {
+                Mode::Normal
+            } else {
+                current
+            };
             self.change_fan(Mode::Maximum, None)
         }
     }
@@ -468,6 +501,14 @@ impl Firmware {
         result
     }
 
+    fn duty(&self, method: &str) -> Option<u16> {
+        let raw = self
+            .read(method)
+            .ok()
+            .filter(|v| *v <= u16::from(MAX_DUTY))?;
+        Some((raw * 100 + u16::from(MAX_DUTY) / 2) / u16::from(MAX_DUTY))
+    }
+
     fn telemetry(&self) -> Telemetry {
         let temp = |method| self.read(method).ok().filter(|v| (1..=115).contains(v));
         let rpm = |method| {
@@ -481,6 +522,8 @@ impl Firmware {
             gpu: temp("getGpuTemp1"),
             rpm1: rpm("getRpm1"),
             rpm2: rpm("getRpm2"),
+            duty1: self.duty("GetCPUFanDuty"),
+            duty2: self.duty("GetGPUFanDuty"),
             mode: self.fan_state().ok().map(FanState::mode),
             boost: self
                 .read("GetDynamicBoostStatus")
@@ -504,6 +547,8 @@ pub struct Telemetry {
     pub gpu: Option<u16>,
     pub rpm1: Option<u16>,
     pub rpm2: Option<u16>,
+    pub duty1: Option<u16>,
+    pub duty2: Option<u16>,
     pub mode: Option<Mode>,
     pub boost: Option<bool>,
     pub charge: Option<u16>,
@@ -521,6 +566,9 @@ pub fn saved_curve() -> Option<Curve> {
 pub enum Command {
     Probe,
     Sample,
+    System(DeviceAction),
+    Lighting(Option<(u8, Option<usize>)>),
+    Disks,
     Curve,
     Fan(Mode, Option<Curve>),
     FanKey,
@@ -537,9 +585,14 @@ pub enum Reply {
         target: bool,
         connected: bool,
         writable: bool,
+        reason: Option<String>,
     },
     Telemetry(Telemetry),
+    System(Devices),
+    Lighting(Option<lighting::Lighting>),
+    Disks(Vec<Disk>),
     Curve(Curve),
+    CurveApplied(Curve),
     FanKey(Mode),
     Done,
     Error(String),
@@ -607,7 +660,7 @@ pub fn watch_cooling(pid: u32) {
     }
     if error != ERROR_ALREADY_EXISTS
         && let Ok(machine) = machine()
-        && exact_model(&machine.manufacturer, &machine.model)
+        && machine.target()
         && let Ok(firmware) = Firmware::connect()
     {
         let _ = firmware.restore_owned();
@@ -615,13 +668,23 @@ pub fn watch_cooling(pid: u32) {
     unsafe { CloseHandle(mutex) };
 }
 
-fn machine() -> Result<Machine> {
+fn machine() -> Result<Identity> {
     let wmi = WMIConnection::new()?;
     let records: Vec<Machine> = wmi.query()?;
     let [machine] = records
         .try_into()
         .map_err(|_| io::Error::other("Missing system model"))?;
-    Ok(machine)
+    let bios: Vec<Bios> = wmi.raw_query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")?;
+    let cpu: Vec<Processor> = wmi.raw_query("SELECT Name FROM Win32_Processor")?;
+    Ok(Identity {
+        machine,
+        bios: bios
+            .into_iter()
+            .next()
+            .map(|b| b.version)
+            .unwrap_or_default(),
+        cpu: cpu.into_iter().next().map(|p| p.name).unwrap_or_default(),
+    })
 }
 
 pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
@@ -631,9 +694,10 @@ pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
     thread::spawn(move || {
         let mut firmware: Option<Firmware> = None;
         let mut watcher: Option<Child> = None;
+        let mut target = false;
         for command in commands {
             let quit = matches!(command, Command::Quit);
-            let result = handle(command, &mut firmware, &mut watcher);
+            let result = handle(command, &mut firmware, &mut watcher, &mut target);
             if settings::read_num("FanRestorePending") != Some(1)
                 && let Some(mut child) = watcher.take()
             {
@@ -658,30 +722,37 @@ fn handle(
     command: Command,
     firmware: &mut Option<Firmware>,
     watcher: &mut Option<Child>,
+    target: &mut bool,
 ) -> Result<Reply> {
     if matches!(command, Command::Probe) {
-        let wmi = WMIConnection::new()?;
-        let machine = machine()?;
-        let versions: Vec<Bios> = wmi.raw_query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")?;
-        let bios = versions.first().map(|b| b.version.as_str()).unwrap_or("?");
-        let target = exact_model(&machine.manufacturer, &machine.model);
+        let identity = machine()?;
+        *target = identity.target();
         let before_max = firmware
             .as_ref()
             .map(|f| f.before_max)
             .unwrap_or(Mode::Normal);
-        *firmware = if target {
-            Firmware::connect().ok().map(|mut f| {
-                f.before_max = before_max;
-                f
-            })
+        let mut reason = None;
+        *firmware = if *target {
+            match Firmware::connect() {
+                Ok(mut found) => {
+                    found.before_max = before_max;
+                    reason = found.write_error.clone();
+                    Some(found)
+                }
+                Err(error) => {
+                    reason = Some(error.to_string());
+                    None
+                }
+            }
         } else {
             None
         };
         return Ok(Reply::Machine {
-            label: format!("{} · BIOS {}", machine.model.trim(), bios),
-            target,
+            label: format!("{} · BIOS {}", identity.machine.model.trim(), identity.bios),
+            target: *target,
             connected: firmware.is_some(),
             writable: firmware.as_ref().is_some_and(|f| f.set.is_some()),
+            reason,
         });
     }
     if matches!(command, Command::Quit) {
@@ -689,6 +760,26 @@ fn handle(
             f.restore_owned()?;
         }
         return Ok(Reply::Quit);
+    }
+    match command {
+        Command::System(action) => return Ok(Reply::System(devices::controls(action)?)),
+        Command::Disks => return Ok(Reply::Disks(devices::disks()?)),
+        Command::Lighting(change) => {
+            if !*target {
+                return Ok(Reply::Lighting(None));
+            }
+            if let Some(name) = conflict()? {
+                return Err(io::Error::other(format!(
+                    "Another hardware controller is running ({name})"
+                ))
+                .into());
+            }
+            if change.is_some() && settings::read_num("HardwareControl") != Some(1) {
+                return Err(io::Error::other("AORUS hardware control is disabled").into());
+            }
+            return Ok(Reply::Lighting(lighting::controls(change)?));
+        }
+        _ => {}
     }
     let f = firmware
         .as_mut()
@@ -708,6 +799,7 @@ fn handle(
                     .flat_map(|p| [p.temperature, p.duty])
                     .collect();
                 settings::write_bytes("UserCurve", &bytes)?;
+                return Ok(Reply::CurveApplied(curve));
             }
         }
         Command::FanKey => {
@@ -725,7 +817,11 @@ fn handle(
             f.write("SetBrightnessOff", 1)?;
         }
         Command::Safe => f.restore_owned()?,
-        Command::Quit | Command::Probe => unreachable!(),
+        Command::Quit
+        | Command::Probe
+        | Command::System(_)
+        | Command::Disks
+        | Command::Lighting(_) => unreachable!(),
     }
     Ok(Reply::Done)
 }

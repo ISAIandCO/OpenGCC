@@ -174,17 +174,64 @@ pub fn safe_curve(before: &Curve, after: &Curve) -> bool {
             .all(|(old, new)| new.temperature <= old.temperature && new.duty >= old.duty)
 }
 
-pub fn exact_model(manufacturer: &str, model: &str) -> bool {
+pub fn move_curve_point(
+    original: &Curve,
+    draft: &mut Curve,
+    index: usize,
+    temperature: u8,
+    duty: u8,
+) -> bool {
+    let Some(len) = curve_len(original) else {
+        return false;
+    };
+    if curve_len(draft) != Some(len) || index >= len {
+        return false;
+    }
+    let previous = index.checked_sub(1).map(|p| draft[p]);
+    let next = (index + 1 < len).then(|| draft[index + 1]);
+    let min_t = previous.map_or(20, |p| p.temperature.saturating_add(1));
+    let max_t = original[index]
+        .temperature
+        .min(next.map_or(100, |p| p.temperature.saturating_sub(1)));
+    let min_d = original[index].duty.max(previous.map_or(0, |p| p.duty));
+    let max_d = next.map_or(MAX_DUTY, |p| p.duty);
+    if min_t > max_t || min_d > max_d {
+        return false;
+    }
+    let next_point = FanPoint {
+        temperature: temperature.clamp(min_t, max_t),
+        duty: duty.clamp(min_d, max_d),
+    };
+    if next_point == draft[index] {
+        return false;
+    }
+    draft[index] = next_point;
+    true
+}
+
+pub fn supported_model(manufacturer: &str, model: &str, bios: &str, cpu: &str) -> bool {
     let manufacturer = manufacturer.trim().to_ascii_uppercase();
     let model = model
         .split_ascii_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_uppercase();
-    matches!(
+    if !matches!(
         manufacturer.as_str(),
         "GIGABYTE" | "GIGABYTE TECHNOLOGY CO., LTD."
-    ) && model == "AORUS 5 SE4"
+    ) {
+        return false;
+    }
+    match model.as_str() {
+        "AORUS 5 SE4" => true,
+        "AORUS 5 SE" => {
+            matches!(bios.trim().to_ascii_uppercase().as_str(), "FB0E" | "FB0F")
+                && cpu
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .any(|token| token.eq_ignore_ascii_case("i7-12700H"))
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,13 +297,22 @@ mod tests {
 
     #[test]
     fn exact_target_and_vendor_packets_exclude_neighbor_models_and_other_input() {
-        assert!(exact_model(
-            "GIGABYTE Technology Co., Ltd.",
-            " AORUS  5 SE4 "
-        ));
-        assert!(!exact_model("GIGABYTE", "AORUS 15 SE4"));
-        assert!(!exact_model("GIGABYTE", "AORUS 5 SE5"));
-        assert!(!exact_model("Other", "AORUS 5 SE4"));
+        let matches =
+            |model, bios, cpu| supported_model("GIGABYTE Technology Co., Ltd.", model, bios, cpu);
+        assert!(matches(" AORUS  5 SE4 ", "", ""));
+        for bios in ["FB0E", "FB0F"] {
+            assert!(matches(
+                "AORUS 5 SE",
+                bios,
+                "12th Gen Intel(R) Core(TM) i7-12700H"
+            ));
+        }
+        assert!(!matches("AORUS 5 SE", "FB0F", "Intel Core i7-13700H"));
+        assert!(!matches("AORUS 5 SE", "FB0F", ""));
+        assert!(!matches("AORUS 5 SE", "FB99", "Intel Core i7-12700H"));
+        assert!(!matches("AORUS 15 SE4", "FB0F", "Intel Core i7-12700H"));
+        assert!(!matches("AORUS 5 SE5", "FB0F", "Intel Core i7-12700H"));
+        assert!(!supported_model("Other", "AORUS 5 SE4", "", ""));
         for (code, key) in [
             (0x84, Hotkey::Fan),
             (0x80, Hotkey::Display),
@@ -305,6 +361,42 @@ mod tests {
             duty: 160,
         };
         assert!(!safe_curve(&current, &safer));
+    }
+
+    #[test]
+    fn dragging_a_curve_point_preserves_the_firmware_envelope() {
+        let mut baseline = Curve::default();
+        baseline[0] = FanPoint {
+            temperature: 30,
+            duty: 70,
+        };
+        baseline[1] = FanPoint {
+            temperature: 60,
+            duty: 130,
+        };
+        baseline[2] = FanPoint {
+            temperature: 85,
+            duty: MAX_DUTY,
+        };
+        let mut draft = baseline;
+        assert!(move_curve_point(&baseline, &mut draft, 1, 21, 100));
+        assert_eq!(
+            draft[1],
+            FanPoint {
+                temperature: 31,
+                duty: 130
+            }
+        );
+        assert!(move_curve_point(&baseline, &mut draft, 1, 80, 190));
+        assert_eq!(
+            draft[1],
+            FanPoint {
+                temperature: 60,
+                duty: 190
+            }
+        );
+        assert!(safe_curve(&baseline, &draft));
+        assert!(!move_curve_point(&baseline, &mut draft, 3, 80, 190));
     }
 
     #[test]

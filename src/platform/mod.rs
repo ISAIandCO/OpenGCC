@@ -1,8 +1,12 @@
+mod curve;
+mod devices;
 mod display;
 mod firmware;
 mod hotkeys;
+mod lighting;
 mod power;
 mod settings;
+mod ui;
 
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -14,16 +18,21 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::*;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
+use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, ReleaseCapture, SetCapture, SetFocus,
+};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::model::{Curve, FanPoint, Hotkey, PowerProfile, TEMPERATURES, curve_len};
+use crate::model::{Hotkey, PowerProfile, TEMPERATURES};
+use devices::{DeviceAction, Devices, Disk};
 use firmware::{Command, Mode, Reply, Telemetry};
+use ui::*;
 
 const CLASS: PCWSTR = w!("OpenGCC.ControlPanel");
 const INSTANCE_MUTEX: PCWSTR = w!("Local\\OpenGCC.ControlPanel");
@@ -34,25 +43,6 @@ const WM_SHOW_APP: u32 = WM_APP + 4;
 const TELEMETRY_TIMER: usize = 1;
 const SMOKE_TIMER: usize = 2;
 const SHUTDOWN_TIMER: usize = 3;
-
-const PROFILE: u16 = 101;
-const APPLY_POWER: u16 = 102;
-const RESTORE_POWER: u16 = 103;
-const APPLY_COLOR: u16 = 104;
-const RESTORE_COLOR: u16 = 105;
-const TARGET_COLOR: u16 = 106;
-const REFRESH: u16 = 107;
-const AUTOSTART: u16 = 108;
-const LANGUAGE: u16 = 109;
-const WRITE_ACCESS: u16 = 110;
-const FAN_MODE: u16 = 111;
-const FAN_APPLY: u16 = 112;
-const CURVE_READ: u16 = 113;
-const CURVE_APPLY: u16 = 114;
-const BOOST: u16 = 115;
-const CHARGE: u16 = 116;
-const CURVE_EDIT: u16 = 117;
-const QUIT: u16 = 120;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -91,312 +81,11 @@ fn localized(ru: bool, english: &'static str, russian: &'static str) -> &'static
     if ru { russian } else { english }
 }
 
-struct Builder {
-    parent: HWND,
-    scale: u32,
-    font: HFONT,
-    title_font: HFONT,
-    ru: bool,
-}
-impl Builder {
-    fn control(&self, class: PCWSTR, text: &str, id: u16, style: u32, rect: [i32; 4]) -> HWND {
-        let [x, y, width, height] = rect.map(|n| n * self.scale as i32 / 96);
-        let edge = if class == w!("EDIT") {
-            WS_EX_CLIENTEDGE
-        } else {
-            0
-        };
-        let item = unsafe {
-            CreateWindowExW(
-                edge,
-                class,
-                wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                width,
-                height,
-                self.parent,
-                id as usize as HMENU,
-                GetModuleHandleW(null()),
-                null(),
-            )
-        };
-        unsafe { SendMessageW(item, WM_SETFONT, self.font as usize, 1) };
-        item
-    }
-    fn text(&self, rect: [i32; 4], text: (&'static str, &'static str)) -> HWND {
-        self.control(w!("STATIC"), localized(self.ru, text.0, text.1), 0, 0, rect)
-    }
-    fn button(
-        &self,
-        id: u16,
-        rect: [i32; 4],
-        text: (&'static str, &'static str),
-        styles: u32,
-    ) -> HWND {
-        self.control(
-            w!("BUTTON"),
-            localized(self.ru, text.0, text.1),
-            id,
-            WS_TABSTOP | styles,
-            rect,
-        )
-    }
-    fn group(&self, rect: [i32; 4], text: (&'static str, &'static str)) {
-        self.control(
-            w!("BUTTON"),
-            localized(self.ru, text.0, text.1),
-            0,
-            BS_GROUPBOX as u32,
-            rect,
-        );
-    }
-    fn combo(&self, id: u16, rect: [i32; 4], choices: &[(&str, &str)]) -> HWND {
-        let item = self.control(
-            w!("COMBOBOX"),
-            "",
-            id,
-            CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
-            rect,
-        );
-        for &(en, ru) in choices {
-            let text = wide(if self.ru { ru } else { en });
-            unsafe { SendMessageW(item, CB_ADDSTRING, 0, text.as_ptr() as LPARAM) };
-        }
-        item
-    }
-    fn edit(&self, id: u16, rect: [i32; 4], style: u32, limit: usize) -> HWND {
-        let edit = self.control(w!("EDIT"), "", id, WS_TABSTOP | style, rect);
-        unsafe { SendMessageW(edit, EM_SETLIMITTEXT, limit, 0) };
-        edit
-    }
-}
-
-struct Controls {
-    machine: HWND,
-    supply: HWND,
-    power_actual: HWND,
-    profile: HWND,
-    numbers: [HWND; 4],
-    temp: HWND,
-    color_combo: HWND,
-    firmware: HWND,
-    stats: HWND,
-    fan_combo: HWND,
-    boost: HWND,
-    charge: HWND,
-    curve: HWND,
-    status: HWND,
-}
-impl Controls {
-    fn build(b: &Builder) -> Self {
-        let title = b.text([18, 12, 340, 34], ("OpenGCC", "OpenGCC"));
-        unsafe { SendMessageW(title, WM_SETFONT, b.title_font as usize, 1) };
-        let machine = b.text(
-            [20, 50, 365, 20],
-            ("Detecting hardware…", "Определение оборудования…"),
-        );
-        let supply = b.text([20, 74, 365, 20], ("", ""));
-        b.button(
-            AUTOSTART,
-            [402, 25, 205, 24],
-            ("Start in tray at sign-in", "Запускать в трее при входе"),
-            BS_AUTOCHECKBOX as u32,
-        );
-        b.combo(
-            LANGUAGE,
-            [456, 57, 145, 100],
-            &[("English", "English"), ("Русский", "Русский")],
-        );
-
-        b.group(
-            [15, 103, 601, 147],
-            ("Windows power plan", "План питания Windows"),
-        );
-        let profile = b.combo(
-            PROFILE,
-            [29, 129, 165, 130],
-            &[
-                ("Balanced", "Баланс"),
-                ("Performance", "Производительность"),
-                ("Battery saver", "Экономия заряда"),
-                ("Custom", "Пользовательский"),
-            ],
-        );
-        b.text([207, 135, 132, 20], ("Maximum CPU %", "Максимум CPU, %"));
-        b.text(
-            [207, 170, 132, 20],
-            ("Energy preference %", "Экономия, EPP %"),
-        );
-        let numbers = [
-            b.edit(0, [342, 127, 49, 24], ES_NUMBER as u32, 3),
-            b.edit(0, [404, 127, 49, 24], ES_NUMBER as u32, 3),
-            b.edit(0, [342, 163, 49, 24], ES_NUMBER as u32, 3),
-            b.edit(0, [404, 163, 49, 24], ES_NUMBER as u32, 3),
-        ];
-        b.text([342, 151, 60, 16], ("AC", "Сеть"));
-        b.text([404, 151, 70, 16], ("Battery", "Батарея"));
-        b.button(
-            APPLY_POWER,
-            [468, 128, 132, 28],
-            ("Apply profile", "Применить"),
-            0,
-        );
-        b.button(
-            RESTORE_POWER,
-            [468, 163, 132, 28],
-            ("Restore plan", "Вернуть план"),
-            0,
-        );
-        let power_actual = b.text([30, 213, 564, 22], ("", ""));
-
-        b.group(
-            [15, 260, 601, 90],
-            ("Internal display (SDR)", "Встроенный дисплей (SDR)"),
-        );
-        let color_combo = b.combo(
-            TARGET_COLOR,
-            [29, 288, 157, 145],
-            &[
-                ("5800 K", "5800 К"),
-                ("6000 K", "6000 К"),
-                ("6500 K", "6500 К"),
-                ("6800 K", "6800 К"),
-                ("Custom", "Своя температура"),
-            ],
-        );
-        let temp = b.edit(0, [197, 287, 72, 25], ES_NUMBER as u32, 4);
-        b.text([278, 292, 175, 20], ("5500–7500 K", "5500–7500 К"));
-        b.button(
-            APPLY_COLOR,
-            [468, 281, 132, 27],
-            ("Apply color", "Применить цвет"),
-            0,
-        );
-        b.button(
-            RESTORE_COLOR,
-            [468, 311, 132, 27],
-            ("Restore color", "Вернуть цвет"),
-            0,
-        );
-
-        b.group(
-            [15, 362, 601, 264],
-            ("AORUS hardware", "Оборудование AORUS"),
-        );
-        let firmware = b.text(
-            [29, 386, 420, 20],
-            (
-                "Checking the firmware interface…",
-                "Проверка интерфейса прошивки…",
-            ),
-        );
-        b.button(
-            REFRESH,
-            [468, 381, 132, 27],
-            ("Recheck", "Перепроверить"),
-            0,
-        );
-        let stats = b.text([29, 412, 569, 20], ("", ""));
-        b.button(
-            WRITE_ACCESS,
-            [29, 434, 556, 24],
-            (
-                "Enable hardware controls (preview)",
-                "Включить аппаратное управление (предварительная версия)",
-            ),
-            BS_AUTOCHECKBOX as u32,
-        );
-        let fan_combo = b.combo(
-            FAN_MODE,
-            [29, 470, 147, 140],
-            &[
-                ("Normal", "Обычный"),
-                ("Gaming", "Игровой"),
-                ("Eco", "Экономичный"),
-                ("Maximum", "Максимум"),
-            ],
-        );
-        b.button(
-            FAN_APPLY,
-            [185, 468, 120, 27],
-            ("Apply cooling", "Сменить режим"),
-            0,
-        );
-        let boost = b.button(
-            BOOST,
-            [319, 469, 270, 24],
-            ("NVIDIA Dynamic Boost", "NVIDIA Dynamic Boost"),
-            BS_AUTOCHECKBOX as u32,
-        );
-        let charge = b.combo(
-            CHARGE,
-            [29, 506, 276, 115],
-            &[
-                ("Charge limit · 100%", "Предел заряда · 100%"),
-                ("Charge limit · 80%", "Предел заряда · 80%"),
-                ("Charge limit · 60%", "Предел заряда · 60%"),
-            ],
-        );
-        b.text(
-            [319, 510, 279, 19],
-            (
-                "Fan curve · temperature:duty (0–229)",
-                "Кривая · температура:ШИМ (0–229)",
-            ),
-        );
-        b.button(
-            CURVE_READ,
-            [29, 546, 133, 27],
-            ("Read curve", "Прочитать кривую"),
-            0,
-        );
-        b.button(
-            CURVE_APPLY,
-            [170, 546, 135, 27],
-            ("Apply curve", "Применить кривую"),
-            0,
-        );
-        let curve = b.edit(
-            CURVE_EDIT,
-            [319, 535, 280, 73],
-            WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32,
-            220,
-        );
-        b.text(
-            [29, 590, 282, 20],
-            (
-                "Fn + Esc · maximum cooling",
-                "Fn + Esc · максимальное охлаждение",
-            ),
-        );
-        let status = b.text([20, 642, 590, 54], ("", ""));
-        Self {
-            machine,
-            supply,
-            power_actual,
-            profile,
-            numbers,
-            temp,
-            color_combo,
-            firmware,
-            stats,
-            fan_combo,
-            boost,
-            charge,
-            curve,
-            status,
-        }
-    }
-}
-
 struct App {
     parent: HWND,
     ctl: Controls,
-    dpi: u32,
-    font: HFONT,
-    title_font: HFONT,
+    theme: Theme,
+    page: Page,
     ru: bool,
     minimized: bool,
     quitting: bool,
@@ -409,12 +98,18 @@ struct App {
     had_supply: Option<u8>,
     telemetry: Option<Telemetry>,
     detected: String,
-    curve: Option<Curve>,
+    reason: Option<String>,
+    blocking_process: Option<String>,
+    devices: Devices,
+    lighting: Option<lighting::Lighting>,
+    disks: Option<Vec<Disk>>,
+    curve: curve::Editor,
     display: display::Display,
     commands: Sender<Command>,
     replies: Receiver<Reply>,
     event_stop: Option<futures::channel::oneshot::Sender<()>>,
     last_key: [Option<Instant>; 8],
+    pending_key: Option<Command>,
     pending_color: bool,
     tray: NOTIFYICONDATAW,
     taskbar_message: u32,
@@ -424,16 +119,8 @@ struct App {
 impl App {
     fn new(parent: HWND, minimized: bool, smoke: bool) -> Self {
         let ru = settings::read_num("Russian") == Some(1);
-        let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
-        let font = make_font(15, dpi, FW_NORMAL as i32);
-        let title_font = make_font(28, dpi, FW_SEMIBOLD as i32);
-        let ctl = Controls::build(&Builder {
-            parent,
-            scale: dpi,
-            font,
-            title_font,
-            ru,
-        });
+        let theme = Theme::new(layout_scale());
+        let ctl = Controls::build(parent, &theme, ru);
         let (commands, replies) = firmware::launch(parent);
         let mut tray: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         tray.cbSize = size_of_val(&tray) as u32;
@@ -459,9 +146,8 @@ impl App {
         let app = Self {
             parent,
             ctl,
-            dpi,
-            font,
-            title_font,
+            theme,
+            page: Page::General,
             ru,
             minimized,
             quitting: false,
@@ -474,18 +160,25 @@ impl App {
             had_supply: None,
             telemetry: None,
             detected: String::new(),
-            curve: firmware::saved_curve(),
+            reason: None,
+            blocking_process: None,
+            devices: Devices::default(),
+            lighting: None,
+            disks: None,
+            curve: curve::Editor::from_saved(firmware::saved_curve()),
             display: display::Display::default(),
             commands,
             replies,
             event_stop: None,
             last_key: [None; 8],
+            pending_key: None,
             pending_color: !smoke,
             tray,
             taskbar_message,
             power_events,
         };
         app.restore_controls();
+        app.ctl.show(app.page);
         app
     }
 
@@ -505,14 +198,17 @@ impl App {
                 ShowWindow(self.parent, SW_RESTORE);
                 SetForegroundWindow(self.parent);
             }
-            self.sample();
-            self.refresh_timer();
+            self.refresh_page();
         }
     }
 
     fn refresh_timer(&self) {
         unsafe { KillTimer(self.parent, TELEMETRY_TIMER) };
-        if self.connected && !self.minimized && !self.quitting {
+        if self.connected
+            && !self.minimized
+            && !self.quitting
+            && matches!(self.page, Page::Dashboard | Page::Cooling)
+        {
             unsafe { SetTimer(self.parent, TELEMETRY_TIMER, 3000, None) };
         }
     }
@@ -553,36 +249,255 @@ impl App {
             self.settings_button(WRITE_ACCESS),
             settings::read_num("HardwareControl") == Some(1),
         );
-        if let Some(curve) = &self.curve {
-            self.show_curve(curve)
-        }
+        set_checked(
+            self.settings_button(OSD),
+            settings::read_num("FanOsd") != Some(0),
+        );
         self.update_availability();
         self.show_telemetry();
+        self.show_devices();
+        self.show_disks();
+        self.show_lighting();
+    }
+
+    fn writer_enabled(&self) -> bool {
+        self.writable
+            && self.blocking_process.is_none()
+            && value_checked(self.settings_button(WRITE_ACCESS))
+    }
+
+    fn enable(&self, id: u16, enabled: bool) {
+        unsafe {
+            EnableWindow(self.settings_button(id), enabled.into());
+        }
     }
 
     fn update_availability(&self) {
-        let enabled =
-            self.writable && !self.busy && value_checked(self.settings_button(WRITE_ACCESS));
+        let enabled = self.writer_enabled() && !self.busy;
+        self.enable(WRITE_ACCESS, self.target);
+        let lighting = self.target && self.blocking_process.is_none() && !self.busy;
+        self.enable(RGB_REFRESH, lighting);
+        let lighting_write = lighting
+            && self.lighting.is_some()
+            && value_checked(self.settings_button(WRITE_ACCESS));
+        self.enable(RGB_BRIGHTNESS, lighting_write);
+        self.enable(RGB_APPLY, lighting_write);
+        self.enable(
+            RGB_COLOR,
+            lighting_write && self.lighting.is_some_and(|s| s.rgb),
+        );
+        for id in FAN_PRESET..FAN_PRESET + 4 {
+            self.enable(id, enabled);
+        }
+        self.enable(CURVE_READ, self.connected && !self.busy);
+        self.enable(GRAPH_RESET, self.curve.loaded());
+        self.enable(CURVE_APPLY, enabled && self.curve.applicable().is_some());
+        self.enable(
+            BOOST,
+            enabled && self.telemetry.as_ref().is_some_and(|s| s.boost.is_some()),
+        );
+        self.enable(
+            CHARGE,
+            enabled && self.telemetry.as_ref().is_some_and(|s| s.charge.is_some()),
+        );
+        for (id, available) in [
+            (DISPLAY_LEVEL, self.devices.brightness.is_some()),
+            (AUDIO_LEVEL, self.devices.volume.is_some()),
+            (MUTE, self.devices.muted.is_some()),
+            (WIFI, self.devices.wifi.is_some()),
+            (BLUETOOTH, self.devices.bluetooth.is_some()),
+        ] {
+            self.enable(id, available && !self.busy);
+        }
+    }
+
+    fn show_devices(&self) {
+        let text = |value: Option<u8>| value.map(|v| format!("{v}%")).unwrap_or_else(|| "—".into());
+        set_text(self.ctl.brightness_status, &text(self.devices.brightness));
+        set_text(self.ctl.audio_status, &text(self.devices.volume));
+        for (id, value) in [
+            (DISPLAY_LEVEL, self.devices.brightness),
+            (AUDIO_LEVEL, self.devices.volume),
+        ] {
+            if let Some(value) = value {
+                unsafe {
+                    SendMessageW(self.settings_button(id), TBM_SETPOS, 1, value.into());
+                }
+            }
+        }
+        let state = |state: Option<bool>| match state {
+            Some(true) => self.lang("On", "Вкл."),
+            Some(false) => self.lang("Off", "Выкл."),
+            None => "—",
+        };
+        set_text(
+            self.settings_button(WIFI),
+            &format!("Wi-Fi · {}", state(self.devices.wifi)),
+        );
+        set_text(
+            self.settings_button(BLUETOOTH),
+            &format!("Bluetooth · {}", state(self.devices.bluetooth)),
+        );
+        set_text(
+            self.settings_button(MUTE),
+            if self.devices.muted == Some(true) {
+                self.lang("Unmute", "Включить звук")
+            } else {
+                self.lang("Mute", "Выключить звук")
+            },
+        );
+    }
+
+    fn show_disks(&self) {
+        let Some(disks) = &self.disks else {
+            set_text(
+                self.ctl.disks,
+                self.lang(
+                    "Click Refresh to query Windows storage.",
+                    "Нажмите «Обновить», чтобы получить данные Windows.",
+                ),
+            );
+            return;
+        };
+        let report = disks
+            .iter()
+            .map(|disk| {
+                let kind = match disk.media_type {
+                    4 => "SSD",
+                    3 => "HDD",
+                    _ => "—",
+                };
+                let health = match disk.health_status {
+                    0 => self.lang("Healthy", "Исправен"),
+                    1 => self.lang("Warning", "Предупреждение"),
+                    2 => self.lang("Unhealthy", "Ошибка"),
+                    _ => self.lang("Unknown", "Неизвестно"),
+                };
+                format!(
+                    "{}\r\n{} · {:.1} {} · {}",
+                    disk.friendly_name,
+                    kind,
+                    disk.size as f64 / 1073741824.0,
+                    self.lang("GiB", "ГиБ"),
+                    health
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n\r\n");
+        set_text(
+            self.ctl.disks,
+            if report.is_empty() {
+                self.lang(
+                    "No physical drives reported.",
+                    "Windows не вернула список накопителей.",
+                )
+            } else {
+                &report
+            },
+        );
+    }
+
+    fn show_lighting(&self) {
+        let status = if let Some(lighting) = self.lighting {
+            unsafe {
+                SendMessageW(
+                    self.settings_button(RGB_BRIGHTNESS),
+                    TBM_SETPOS,
+                    1,
+                    lighting.brightness.into(),
+                );
+            }
+            let kind = if lighting.rgb {
+                self.lang("RGB controller", "Контроллер RGB")
+            } else {
+                self.lang("White backlight controller", "Контроллер белой подсветки")
+            };
+            let palette = [
+                self.lang("White", "Белый"),
+                self.lang("Red", "Красный"),
+                self.lang("Green", "Зелёный"),
+                self.lang("Blue", "Синий"),
+                self.lang("Purple", "Фиолетовый"),
+            ];
+            let effect = lighting.palette.and_then(|n| palette.get(n).copied());
+            let mut result = format!("{kind} · {}%", lighting.brightness);
+            if let Some(color) = effect {
+                result.push_str(" · ");
+                result.push_str(color);
+            }
+            result
+        } else if let Some(process) = &self.blocking_process {
+            format!(
+                "{} · {process}",
+                self.lang(
+                    "Close GCC to access the keyboard",
+                    "Закройте GCC для доступа к клавиатуре"
+                )
+            )
+        } else {
+            self.lang(
+                "No compatible keyboard controller detected.",
+                "Совместимый контроллер клавиатуры не обнаружен.",
+            )
+            .into()
+        };
+        select(self.settings_button(RGB_COLOR), Some(0));
+        set_text(self.ctl.lighting_status, &status);
+    }
+
+    fn update_graph_status(&self) {
+        let text = if let Some((t, duty)) = self.curve.status() {
+            format!("{t} °C · {duty}%")
+        } else if self.curve.loaded() {
+            self.lang(
+                "Drag the points to edit. Full speed is required by 85 °C.",
+                "Перетащите точки. Полная скорость нужна к 85 °C.",
+            )
+            .into()
+        } else {
+            self.lang(
+                "Read the curve from firmware to edit it.",
+                "Считайте кривую из прошивки для редактирования.",
+            )
+            .into()
+        };
+        set_text(self.ctl.graph_status, &text);
+    }
+
+    fn redraw(&self) {
         unsafe {
-            EnableWindow(self.settings_button(WRITE_ACCESS), self.writable.into());
-            EnableWindow(self.ctl.fan_combo, enabled.into());
-            EnableWindow(self.settings_button(FAN_APPLY), enabled.into());
-            EnableWindow(
-                self.settings_button(CURVE_READ),
-                (self.connected && !self.busy).into(),
-            );
-            EnableWindow(
-                self.settings_button(CURVE_APPLY),
-                (enabled && self.curve.is_some()).into(),
-            );
-            EnableWindow(
-                self.ctl.boost,
-                (enabled && self.telemetry.as_ref().is_some_and(|s| s.boost.is_some())).into(),
-            );
-            EnableWindow(
-                self.ctl.charge,
-                (enabled && self.telemetry.as_ref().is_some_and(|s| s.charge.is_some())).into(),
-            );
+            InvalidateRect(self.parent, null(), 0);
+        }
+    }
+
+    fn select_page(&mut self, page: Page) {
+        self.page = page;
+        let (en, ru) = page.label();
+        set_text(self.ctl.page_title, self.lang(en, ru));
+        self.ctl.show(page);
+        for i in 0..Page::ALL.len() {
+            unsafe {
+                InvalidateRect(self.settings_button(NAV_FIRST + i as u16), null(), 0);
+            }
+        }
+        self.redraw();
+        self.refresh_page();
+    }
+
+    fn refresh_page(&mut self) {
+        self.refresh_timer();
+        if self.smoke || self.minimized {
+            return;
+        }
+        self.sample();
+        match self.page {
+            Page::General => self.command(Command::System(DeviceAction::Read)),
+            Page::Cooling if self.connected && !self.curve.loaded() => self.command(Command::Curve),
+            Page::Lighting if self.target && self.blocking_process.is_none() => {
+                self.command(Command::Lighting(None))
+            }
+            Page::Disks if self.disks.is_none() => self.command(Command::Disks),
+            _ => {}
         }
     }
 
@@ -629,100 +544,153 @@ impl App {
             Mode::Eco => self.lang("Eco", "Экономичный"),
             Mode::Maximum => self.lang("Maximum", "Максимум"),
             Mode::Curve => self.lang("Custom curve", "Своя кривая"),
+            Mode::Fixed => self.lang("Fixed duty", "Фиксированные обороты"),
             Mode::Other => self.lang("Other firmware mode", "Другой режим прошивки"),
         }
     }
 
     fn show_telemetry(&self) {
-        let interface = if self.writable {
+        if !self.detected.is_empty() {
+            set_text(self.ctl.machine, &self.detected);
+        }
+        let connection = if self.writable {
             self.lang(
-                "Gigabyte ACPI WMI · available",
-                "Gigabyte ACPI WMI · доступен",
+                "Gigabyte ACPI WMI is available",
+                "Gigabyte ACPI WMI доступен",
             )
         } else if self.connected {
             self.lang(
-                "Gigabyte ACPI WMI · read-only",
-                "Gigabyte ACPI WMI · только чтение",
+                "Gigabyte ACPI WMI is read-only",
+                "Gigabyte ACPI WMI доступен для чтения",
             )
         } else if self.target {
             self.lang(
-                "Gigabyte ACPI WMI · unavailable. See README.",
-                "Gigabyte ACPI WMI · недоступен. См. README.",
+                "Gigabyte ACPI WMI is unavailable",
+                "Gigabyte ACPI WMI недоступен",
             )
         } else if !self.detected.is_empty() {
             self.lang(
-                "AORUS 5 SE4 hardware controls require that exact model.",
-                "Аппаратное управление доступно для модели AORUS 5 SE4.",
+                "Model outside the supported SE4 firmware family",
+                "Модель не относится к поддерживаемому семейству SE4",
             )
         } else {
-            return;
+            self.lang("Checking firmware…", "Проверка прошивки…")
         };
-        set_text(self.ctl.firmware, interface);
-        if !self.detected.is_empty() {
-            set_text(self.ctl.machine, &self.detected)
-        }
-        let Some(s) = &self.telemetry else {
-            set_text(self.ctl.stats, "");
-            return;
+        set_text(self.ctl.firmware, connection);
+        let detail = if let Some(process) = &self.blocking_process {
+            format!(
+                "{} ({process})",
+                self.lang(
+                    "Close the other cooling utility to enable writes.",
+                    "Закройте другую программу управления, чтобы разблокировать запись."
+                )
+            )
+        } else if let Some(reason) = &self.reason {
+            reason.clone()
+        } else if self.writable && !self.writer_enabled() {
+            self.lang(
+                "Activate hardware control in Settings.",
+                "Разрешите аппаратное управление в настройках.",
+            )
+            .into()
+        } else {
+            String::new()
         };
-        let value = |n: Option<u16>| n.map(|v| v.to_string()).unwrap_or("—".into());
-        let fan = self.lang("Fans", "Вентиляторы");
-        let unit = self.lang("RPM", "об/мин");
-        let mode = s.mode.map(|m| self.mode_name(m)).unwrap_or("—");
-        set_text(
-            self.ctl.stats,
-            &format!(
-                "CPU {} °C   GPU {} °C   {fan} {} / {} {unit}   ·   {mode}",
-                value(s.cpu),
-                value(s.gpu),
-                value(s.rpm1),
-                value(s.rpm2)
+        set_text(self.ctl.detail, &detail);
+        let sample = self.telemetry.as_ref();
+        let rpm = self.lang("RPM", "об/мин");
+        let text = |n: Option<u16>, unit: &str| {
+            n.map(|v| format!("{v} {unit}"))
+                .unwrap_or_else(|| "—".into())
+        };
+        let values = [
+            text(sample.and_then(|s| s.cpu), "°C"),
+            text(sample.and_then(|s| s.gpu), "°C"),
+            text(
+                power::supply().and_then(|(_, level)| level.map(u16::from)),
+                "%",
             ),
-        );
+            text(sample.and_then(|s| s.rpm1), rpm),
+            text(sample.and_then(|s| s.rpm2), rpm),
+            text(memory(), "%"),
+        ];
+        for (label, value) in self.ctl.dashboard.into_iter().zip(&values) {
+            set_text(label, value);
+        }
+        let mode = sample
+            .and_then(|s| s.mode)
+            .map(|mode| self.mode_name(mode))
+            .unwrap_or("—");
+        let cooling = if let Some(s) = sample {
+            let duty = |v: Option<u16>| {
+                v.map(|value| format!("{value}%"))
+                    .unwrap_or_else(|| "—".into())
+            };
+            format!(
+                "{mode}\r\nCPU {}   GPU {}\r\n1 · {} · {}\r\n2 · {} · {}",
+                values[0],
+                values[1],
+                values[3],
+                duty(s.duty1),
+                values[4],
+                duty(s.duty2)
+            )
+        } else {
+            connection.into()
+        };
+        set_text(self.ctl.cooling_status, &cooling);
         if !self.busy {
-            set_checked(self.ctl.boost, s.boost == Some(true));
+            select(
+                self.ctl.boost,
+                sample.and_then(|s| s.boost).map(usize::from),
+            );
             select(
                 self.ctl.charge,
-                s.charge
-                    .and_then(|charge| [100, 80, 60].iter().position(|&n| n == charge)),
+                sample
+                    .and_then(|s| s.charge)
+                    .and_then(|level| [100, 80, 60].iter().position(|&v| v == level)),
             );
         }
-        if index(self.ctl.fan_combo).is_none() {
-            select(
-                self.ctl.fan_combo,
-                s.mode.and_then(|mode| {
-                    [Mode::Normal, Mode::Gaming, Mode::Eco, Mode::Maximum]
-                        .iter()
-                        .position(|&m| m == mode)
-                }),
-            );
+        for id in FAN_PRESET..FAN_PRESET + 4 {
+            unsafe {
+                InvalidateRect(self.settings_button(id), null(), 0);
+            }
         }
     }
 
-    fn show_curve(&self, curve: &Curve) {
-        set_text(
-            self.ctl.curve,
-            &curve
-                .iter()
-                .take_while(|p| **p != FanPoint::default())
-                .map(|p| format!("{}:{}", p.temperature, p.duty))
-                .collect::<Vec<_>>()
-                .chunks(4)
-                .map(|p| p.join("  "))
-                .collect::<Vec<_>>()
-                .join("\r\n"),
-        );
-    }
-    fn parse_curve(&self) -> Option<Curve> {
-        let mut result = Curve::default();
-        for (i, pair) in get_text(self.ctl.curve).split_whitespace().enumerate() {
-            let (temp, duty) = pair.split_once(':')?;
-            *result.get_mut(i)? = FanPoint {
-                temperature: temp.parse().ok()?,
-                duty: duty.parse().ok()?,
-            };
+    fn slider(&mut self, id: u16, notification: u16) {
+        let value =
+            unsafe { SendMessageW(self.settings_button(id), TBM_GETPOS, 0, 0) }.clamp(0, 100) as u8;
+        let (label, action) = match id {
+            DISPLAY_LEVEL => (self.ctl.brightness_status, DeviceAction::Brightness(value)),
+            AUDIO_LEVEL => (self.ctl.audio_status, DeviceAction::Volume(value)),
+            _ => return,
+        };
+        set_text(label, &format!("{value}%"));
+        if matches!(u32::from(notification), TB_ENDTRACK | TB_THUMBPOSITION)
+            && !self.quitting
+            && !self.smoke
+        {
+            self.command(Command::System(action));
         }
-        curve_len(&result).map(|_| result)
+    }
+
+    fn open(&self, target: &str) -> io::Result<&'static str> {
+        let result = unsafe {
+            ShellExecuteW(
+                self.parent,
+                null(),
+                wide(target).as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if result <= 32 {
+            Err(io::Error::other(format!("Windows shell returned {result}")))
+        } else {
+            Ok(self.lang("Opened system controls.", "Открыты системные настройки."))
+        }
     }
 
     fn command(&mut self, command: Command) {
@@ -735,6 +703,14 @@ impl App {
         }
     }
 
+    fn hotkey_command(&mut self, command: Command) {
+        if self.busy {
+            self.pending_key = Some(command);
+        } else {
+            self.command(command);
+        }
+    }
+
     fn handle_result(&mut self) {
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
@@ -743,13 +719,20 @@ impl App {
                     target,
                     connected,
                     writable,
+                    reason,
                 } => {
                     self.busy = false;
                     self.target = target;
                     self.connected = connected;
                     self.writable = writable;
                     self.detected = label;
+                    self.reason = reason;
+                    self.blocking_process = (target && !self.smoke)
+                        .then(|| firmware::conflict().ok().flatten())
+                        .flatten();
                     self.telemetry = None;
+                    self.lighting = None;
+                    self.show_lighting();
                     if target && !self.smoke {
                         if let Err(error) = hotkeys::register(self.parent) {
                             self.status(&error.to_string());
@@ -758,31 +741,67 @@ impl App {
                     }
                     if connected && settings::read_num("FanRestorePending") == Some(1) {
                         let _ = self.commands.send(Command::Safe);
-                    } else if connected && !self.minimized {
-                        self.sample();
                     }
-                    self.refresh_timer();
+                    self.refresh_page();
                 }
                 Reply::Telemetry(values) => {
                     self.sampling = false;
                     self.telemetry = Some(values);
+                    if self.page == Page::Cooling {
+                        self.redraw();
+                    }
+                }
+                Reply::System(devices) => {
+                    self.busy = false;
+                    self.devices = devices;
+                    self.show_devices();
+                }
+                Reply::Lighting(current) => {
+                    self.busy = false;
+                    self.lighting = current;
+                    self.show_lighting();
+                    if current.is_some() {
+                        self.status(self.lang(
+                            "Lighting read from keyboard.",
+                            "Подсветка считана с клавиатуры.",
+                        ));
+                    }
+                }
+                Reply::Disks(disks) => {
+                    self.busy = false;
+                    self.disks = Some(disks);
+                    self.show_disks();
                 }
                 Reply::Curve(curve) => {
                     self.busy = false;
-                    self.show_curve(&curve);
-                    self.curve = Some(curve);
-                    self.status(
-                        self.lang("Curve read from firmware.", "Кривая считана из прошивки."),
-                    );
+                    let valid = self.curve.read(curve);
+                    self.update_graph_status();
+                    self.redraw();
+                    self.status(if valid {
+                        self.lang("Curve read from firmware.", "Кривая считана из прошивки.")
+                    } else {
+                        self.lang(
+                            "The firmware returned an unusable fan curve.",
+                            "Прошивка вернула непригодную таблицу вентиляторов.",
+                        )
+                    });
+                }
+                Reply::CurveApplied(curve) => {
+                    self.busy = false;
+                    self.curve.read(curve);
+                    self.update_graph_status();
+                    self.redraw();
+                    self.status(self.lang(
+                        "Firmware confirmed the fan curve.",
+                        "Прошивка подтвердила кривую вентиляторов.",
+                    ));
+                    self.sample();
                 }
                 Reply::FanKey(mode) => {
                     self.busy = false;
-                    select(
-                        self.ctl.fan_combo,
-                        [Mode::Normal, Mode::Gaming, Mode::Eco, Mode::Maximum]
-                            .iter()
-                            .position(|&m| m == mode),
-                    );
+                    if let Some(data) = self.telemetry.as_mut() {
+                        data.mode = Some(mode);
+                    }
                     let message = self.mode_name(mode);
                     self.status(message);
                     self.osd(message);
@@ -800,6 +819,7 @@ impl App {
                     self.sampling = false;
                     self.busy = false;
                     self.status(&error);
+                    self.show_devices();
                     if self.quitting {
                         unsafe {
                             MessageBoxW(
@@ -821,9 +841,18 @@ impl App {
             self.show_telemetry();
             self.update_availability();
         }
+        if !self.busy
+            && !self.quitting
+            && let Some(command) = self.pending_key.take()
+        {
+            self.command(command);
+        }
     }
 
     fn osd(&self, message: &str) {
+        if settings::read_num("FanOsd") == Some(0) {
+            return;
+        }
         let mut tray = self.tray;
         tray.uFlags = NIF_INFO;
         tray.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
@@ -843,12 +872,15 @@ impl App {
         }
         match key {
             Hotkey::Fan if self.writable && value_checked(self.settings_button(WRITE_ACCESS)) => {
-                self.command(Command::FanKey)
+                self.hotkey_command(Command::FanKey)
             }
             Hotkey::Display
                 if self.writable && value_checked(self.settings_button(WRITE_ACCESS)) =>
             {
-                self.command(Command::DisplayOff)
+                self.hotkey_command(Command::DisplayOff)
+            }
+            Hotkey::KeyboardLight if self.page == Page::Lighting && !self.minimized => {
+                self.command(Command::Lighting(None));
             }
             Hotkey::Ai
                 if value_checked(self.settings_button(WRITE_ACCESS))
@@ -876,7 +908,7 @@ impl App {
         if self.quitting {
             return;
         }
-        let is_select = matches!(id, PROFILE | TARGET_COLOR | LANGUAGE | CHARGE);
+        let is_select = matches!(id, PROFILE | TARGET_COLOR | LANGUAGE | CHARGE | BOOST);
         if (is_select && notification != CBN_SELCHANGE as u16)
             || (!is_select && notification != BN_CLICKED as u16)
         {
@@ -884,6 +916,13 @@ impl App {
         }
         if id == QUIT {
             self.quit();
+            return;
+        }
+        if let Some(page) = id
+            .checked_sub(NAV_FIRST)
+            .and_then(|n| Page::ALL.get(n as usize))
+        {
+            self.select_page(*page);
             return;
         }
         let status: io::Result<&str> = match id {
@@ -954,33 +993,83 @@ impl App {
                 self.power_status();
                 return;
             }
-            FAN_APPLY => {
-                if let Some(mode) = index(self.ctl.fan_combo)
-                    .and_then(|n| [Mode::Normal, Mode::Gaming, Mode::Eco, Mode::Maximum].get(n))
-                {
-                    self.command(Command::Fan(*mode, None));
-                }
+            FAN_PRESET..=133 => {
+                let mode = [Mode::Normal, Mode::Gaming, Mode::Eco, Mode::Maximum]
+                    [usize::from(id - FAN_PRESET)];
+                self.command(Command::Fan(mode, None));
                 return;
             }
             CURVE_READ => {
                 self.command(Command::Curve);
                 return;
             }
+            GRAPH_RESET => {
+                self.curve.reset();
+                self.update_graph_status();
+                self.redraw();
+                self.update_availability();
+                return;
+            }
             CURVE_APPLY => {
-                if let Some(curve) = self.parse_curve() {
+                if let Some(curve) = self.curve.applicable() {
                     self.command(Command::Fan(Mode::Curve, Some(curve)));
-                } else {
-                    self.status(self.lang(
-                        "Enter ordered temperature:duty pairs.",
-                        "Введите упорядоченные пары температура:ШИМ.",
-                    ));
                 }
                 return;
             }
             BOOST => {
-                self.command(Command::Boost(value_checked(self.ctl.boost)));
+                if let Some(choice) = index(self.ctl.boost) {
+                    self.command(Command::Boost(choice == 1));
+                }
                 return;
             }
+            MUTE | WIFI | BLUETOOTH => {
+                let action = match id {
+                    MUTE => self.devices.muted.map(|v| DeviceAction::Mute(!v)),
+                    WIFI => self.devices.wifi.map(|v| DeviceAction::Wifi(!v)),
+                    _ => self.devices.bluetooth.map(|v| DeviceAction::Bluetooth(!v)),
+                };
+                if let Some(action) = action {
+                    self.command(Command::System(action));
+                }
+                return;
+            }
+            OSD => settings::write_num(
+                "FanOsd",
+                u32::from(value_checked(self.settings_button(OSD))),
+            )
+            .map(|_| {
+                self.lang(
+                    "Notification preference saved.",
+                    "Настройка уведомлений сохранена.",
+                )
+            }),
+            WINDOWS_WIFI => self.open("ms-settings:network-wifi"),
+            WINDOWS_BLUETOOTH => self.open("ms-settings:bluetooth"),
+            NIGHT => self.open("ms-settings:nightlight"),
+            GRAPHICS => self.open("ms-settings:display-advancedgraphics"),
+            PROJECT => self.open("DisplaySwitch.exe"),
+            RGB_REFRESH => {
+                self.command(Command::Lighting(None));
+                return;
+            }
+            RGB_APPLY => {
+                let brightness =
+                    unsafe { SendMessageW(self.settings_button(RGB_BRIGHTNESS), TBM_GETPOS, 0, 0) }
+                        .clamp(0, 100) as u8;
+                let palette = index(self.settings_button(RGB_COLOR)).and_then(|n| n.checked_sub(1));
+                self.command(Command::Lighting(Some((brightness, palette))));
+                return;
+            }
+            OPEN_HARDWARE => {
+                self.select_page(Page::Settings);
+                return;
+            }
+            DISK_REFRESH => {
+                self.command(Command::Disks);
+                return;
+            }
+            DISK_SETTINGS => self.open("ms-settings:storagesense"),
+            SETUP_HELP => self.open("https://github.com/ISAIandCO/OpenGCC#переход-с-gcc"),
             CHARGE => {
                 if let Some(p) = index(self.ctl.charge).and_then(|n| [100, 80, 60].get(n)) {
                     self.command(Command::Charge(*p));
@@ -1004,15 +1093,21 @@ impl App {
             }
         }
         self.power_status();
+        self.show_telemetry();
         self.update_availability();
     }
 
     fn write_access(&mut self) -> io::Result<&'static str> {
         let new = value_checked(self.settings_button(WRITE_ACCESS));
         if new {
-            if let Some(name) = firmware::conflict()? {
+            self.blocking_process = firmware::conflict()?;
+            if let Some(process) = &self.blocking_process {
                 return Err(io::Error::other(format!(
-                    "Another hardware controller is running ({name})"
+                    "{} ({process})",
+                    self.lang(
+                        "Another hardware controller is running",
+                        "Запущена другая программа управления оборудованием"
+                    )
                 )));
             }
             let message = self.lang(
@@ -1080,32 +1175,17 @@ impl App {
         }
         let profile = index(self.ctl.profile);
         let numbers = self.ctl.numbers.map(get_text);
-        let fan = index(self.ctl.fan_combo);
         let temp = get_text(self.ctl.temp);
         let color = index(self.ctl.color_combo);
-        let curve = get_text(self.ctl.curve);
-        let mut child = unsafe { GetWindow(self.parent, GW_CHILD) };
-        while !child.is_null() {
-            unsafe {
-                let next = GetWindow(child, GW_HWNDNEXT);
-                DestroyWindow(child);
-                child = next;
-            }
-        }
+        self.ctl.remove();
         self.ru = ru;
-        self.ctl = Controls::build(&Builder {
-            parent: self.parent,
-            scale: self.dpi,
-            font: self.font,
-            title_font: self.title_font,
-            ru,
-        });
+        self.ctl = Controls::build(self.parent, &self.theme, ru);
         self.restore_controls();
         select(self.ctl.profile, profile);
-        select(self.ctl.fan_combo, fan);
         select(self.ctl.color_combo, color);
         set_text(self.ctl.temp, &temp);
-        set_text(self.ctl.curve, &curve);
+        self.update_graph_status();
+        self.select_page(self.page);
         for (window, number) in self.ctl.numbers.into_iter().zip(numbers) {
             set_text(window, &number);
         }
@@ -1194,12 +1274,6 @@ impl Drop for App {
             for event in &self.power_events {
                 UnregisterPowerSettingNotification(*event);
             }
-            if !self.font.is_null() {
-                DeleteObject(self.font);
-            }
-            if !self.title_font.is_null() {
-                DeleteObject(self.title_font);
-            }
         }
     }
 }
@@ -1228,6 +1302,28 @@ fn make_font(pixels: i32, dpi: u32, weight: i32) -> HFONT {
     }
 }
 
+fn layout_scale() -> u32 {
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    let mut work: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) } == 0
+    {
+        return dpi;
+    }
+    let horizontal = ((work.right - work.left - 24).max(0) * 96 / WIDTH) as u32;
+    let vertical = ((work.bottom - work.top - 56).max(0) * 96 / HEIGHT) as u32;
+    dpi.min(horizontal).min(vertical).max(56)
+}
+
+fn memory() -> Option<u16> {
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = size_of_val(&memory) as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.dwMemoryLoad as u16)
+}
+
+fn mouse_position(param: LPARAM) -> (i32, i32) {
+    (i32::from(param as i16), i32::from((param >> 16) as i16))
+}
+
 fn copy_utf16(target: &mut [u16], text: &str) {
     target.fill(0);
     let count = target.len().saturating_sub(1);
@@ -1248,7 +1344,7 @@ unsafe extern "system" fn window_proc(
     }
     let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut WindowState;
     // Ignore synchronous child notifications generated while building or changing controls.
-    if message == WM_COMMAND && (wparam as u16 == 0 || wparam as u16 == CURVE_EDIT) {
+    if message == WM_COMMAND && (wparam as u16 == 0) {
         return 0;
     }
     let basic = matches!(
@@ -1264,11 +1360,26 @@ unsafe extern "system" fn window_proc(
             | WM_DISPLAYCHANGE
             | WM_INPUT
             | WM_ENDSESSION
+            | WM_PAINT
+            | WM_DRAWITEM
+            | WM_CTLCOLORSTATIC
+            | WM_CTLCOLOREDIT
+            | WM_CTLCOLORLISTBOX
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_MOUSEMOVE
+            | WM_CAPTURECHANGED
+            | WM_KEYDOWN
+            | WM_HSCROLL
+            | WM_ACTIVATEAPP
     );
     if pointer.is_null() {
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     }
     let state = unsafe { &*pointer };
+    if message == WM_ERASEBKGND {
+        return 1;
+    }
     if !basic {
         if let Ok(app) = state.app.try_borrow()
             && app.taskbar_message != 0
@@ -1288,6 +1399,90 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     };
     match message {
+        WM_PAINT => unsafe {
+            let mut paint: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(window, &mut paint);
+            app.theme.paint(dc, app.page);
+            if app.page == Page::Cooling {
+                app.curve.paint(
+                    dc,
+                    &app.theme,
+                    app.ru,
+                    app.telemetry.as_ref().and_then(|s| s.cpu),
+                );
+            }
+            EndPaint(window, &paint);
+        },
+        WM_DRAWITEM if lparam != 0 => {
+            let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+            let id = item.CtlID as u16;
+            let active = id
+                .checked_sub(NAV_FIRST)
+                .and_then(|n| Page::ALL.get(n as usize))
+                == Some(&app.page)
+                || (FAN_PRESET..FAN_PRESET + 4).contains(&id)
+                    && app.telemetry.as_ref().and_then(|s| s.mode)
+                        == Some(
+                            [Mode::Normal, Mode::Gaming, Mode::Eco, Mode::Maximum]
+                                [(id - FAN_PRESET) as usize],
+                        );
+            app.theme.draw_button(item, active);
+            return 1;
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            return app
+                .theme
+                .control_color(wparam as HDC, message, lparam as HWND);
+        }
+        WM_LBUTTONDOWN if app.page == Page::Cooling => {
+            let (x, y) = mouse_position(lparam);
+            let App { curve, theme, .. } = &mut *app;
+            if curve.pick(theme, x, y) {
+                unsafe {
+                    SetFocus(window);
+                    SetCapture(window);
+                }
+                app.update_graph_status();
+                app.redraw();
+            }
+        }
+        WM_MOUSEMOVE if app.curve.dragging => {
+            let (x, y) = mouse_position(lparam);
+            let App { curve, theme, .. } = &mut *app;
+            if curve.drag(theme, x, y) {
+                app.update_graph_status();
+                app.update_availability();
+                app.redraw();
+            }
+        }
+        WM_LBUTTONUP if app.curve.dragging => {
+            app.curve.dragging = false;
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+        WM_CAPTURECHANGED => app.curve.dragging = false,
+        WM_KEYDOWN if app.page == Page::Cooling => {
+            if app.curve.arrow(wparam as u32) {
+                app.update_graph_status();
+                app.update_availability();
+                app.redraw();
+            }
+        }
+        WM_ACTIVATEAPP if wparam != 0 && !app.smoke => {
+            app.blocking_process = if app.target {
+                firmware::conflict().ok().flatten()
+            } else {
+                None
+            };
+            app.show_telemetry();
+            app.update_availability();
+            app.refresh_page();
+        }
+        WM_HSCROLL if lparam != 0 => {
+            let id = unsafe { GetDlgCtrlID(lparam as HWND) };
+            app.slider(id as u16, wparam as u16);
+        }
         WM_WORK => {
             if !app.quitting {
                 app.display_changed_if_pending();
@@ -1301,6 +1496,17 @@ unsafe extern "system" fn window_proc(
         WM_TIMER => match wparam {
             TELEMETRY_TIMER if unsafe { IsIconic(window) } == 0 => app.sample(),
             SMOKE_TIMER => {
+                for page in Page::ALL {
+                    app.select_page(page);
+                    let visible = app.ctl.elements.iter().all(|(owner, handle)| {
+                        !handle.is_null()
+                            && (unsafe { IsWindowVisible(*handle) } != 0)
+                                == (owner.is_none() || *owner == Some(page))
+                    });
+                    if !visible {
+                        std::process::exit(7);
+                    }
+                }
                 unsafe { DestroyWindow(window) };
             }
             SHUTDOWN_TIMER => {
@@ -1342,6 +1548,7 @@ unsafe extern "system" fn window_proc(
                     app.lang("Keyboard backlight on", "Подсветка клавиатуры включена")
                 };
                 app.status(state);
+                app.key(Hotkey::KeyboardLight);
             }
             _ => {}
         },
@@ -1440,23 +1647,27 @@ pub fn run() {
         hInstance: instance,
         hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-        hbrBackground: (COLOR_WINDOW as usize + 1) as HBRUSH,
+        hbrBackground: null_mut(),
         lpszMenuName: null(),
         lpszClassName: CLASS,
     };
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES,
+        });
         if RegisterClassW(&class) == 0 {
             std::process::exit(3);
         }
     }
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let dpi = unsafe { GetDpiForSystem() }.max(96) as i32;
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let dpi = layout_scale() as i32;
     let mut bounds = RECT {
         left: 0,
         top: 0,
-        right: 632 * dpi / 96,
-        bottom: 700 * dpi / 96,
+        right: WIDTH * dpi / 96,
+        bottom: HEIGHT * dpi / 96,
     };
     let window = unsafe {
         AdjustWindowRectEx(&mut bounds, style, 0, WS_EX_CONTROLPARENT);
@@ -1479,16 +1690,7 @@ pub fn run() {
         std::process::exit(4);
     }
     let mut app = App::new(window, tray, smoke);
-    if [
-        app.ctl.profile,
-        app.ctl.temp,
-        app.ctl.fan_combo,
-        app.ctl.stats,
-        app.ctl.status,
-    ]
-    .iter()
-    .any(|item| item.is_null())
-    {
+    if app.ctl.elements.iter().any(|(_, handle)| handle.is_null()) {
         std::process::exit(5);
     }
     app.power_status();
