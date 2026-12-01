@@ -57,9 +57,15 @@ try {
     if ((Get-FileHash -LiteralPath $extractorArchive -Algorithm SHA256).Hash -ne '9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC') {
         throw 'Unexpected SHA-256 for the 7-Zip distribution.'
     }
-    & (Join-Path ([Environment]::SystemDirectory) 'tar.exe') -xf $extractorArchive -C $extractor '7z.exe' '7z.dll' 'License.txt'
+    $members = @('7z.exe', '7z.dll', 'License.txt')
+    $sevenZip = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) '7-Zip\7z.exe'
+    if (Test-Path -LiteralPath $sevenZip -PathType Leaf) {
+        & $sevenZip e -y "-o$extractor" $extractorArchive @members | Out-Null
+    } else {
+        & (Join-Path ([Environment]::SystemDirectory) 'tar.exe') -xf $extractorArchive -C $extractor @members
+    }
     if ($LASTEXITCODE) { throw "7-Zip extraction failed ($LASTEXITCODE)." }
-    foreach ($name in '7z.exe', '7z.dll', 'License.txt') {
+    foreach ($name in $members) {
         if (!(Test-Path -LiteralPath (Join-Path $extractor $name) -PathType Leaf)) { throw "7-Zip resource is missing: $name" }
     }
     Set-Content -LiteralPath (Join-Path $extractor 'Source.txt') -Encoding ascii -Value "https://github.com/ip7z/7zip/releases/tag/$extractorVersion"
