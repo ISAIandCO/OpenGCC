@@ -1,5 +1,7 @@
 /target/
 /dist/
+/ui/bin/
+/ui/obj/
 /vendor/
 *.exe
 *.dll

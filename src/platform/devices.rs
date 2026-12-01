@@ -49,11 +49,6 @@ struct BrightnessInput {
     timeout: u32,
     brightness: u8,
 }
-#[derive(Deserialize)]
-struct BrightnessOutput {
-    #[serde(rename = "ReturnValue")]
-    code: u32,
-}
 
 fn brightness(wmi: &WMIConnection) -> Result<PanelBrightness> {
     let list: Vec<PanelBrightness> = wmi.raw_query(
@@ -67,19 +62,23 @@ fn brightness(wmi: &WMIConnection) -> Result<PanelBrightness> {
 
 fn set_brightness(requested: u8) -> Result<()> {
     let wmi = WMIConnection::with_namespace_path("ROOT\\WMI")?;
-    let actual = brightness(&wmi)?
+    let panel = brightness(&wmi)?;
+    let actual = panel
         .levels
         .into_iter()
         .filter(|v| *v <= 100)
         .min_by_key(|level| level.abs_diff(requested))
         .ok_or_else(|| io::Error::other("The panel exposes no supported brightness levels"))?;
+    if panel.current == actual {
+        return Ok(());
+    }
     let methods: Vec<BrightnessMethods> =
         wmi.raw_query("SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE")?;
     let [method] = methods
         .try_into()
         .map_err(|_| io::Error::other("Expected one active brightness method"))?;
     let method: BrightnessMethods = method;
-    let result: BrightnessOutput = wmi.exec_instance_method::<BrightnessMethods, _>(
+    wmi.exec_instance_method::<BrightnessMethods, ()>(
         &method.path,
         "WmiSetBrightness",
         BrightnessInput {
@@ -87,8 +86,8 @@ fn set_brightness(requested: u8) -> Result<()> {
             brightness: actual,
         },
     )?;
-    if result.code != 0 {
-        return Err(io::Error::other(format!("WmiSetBrightness returned {}", result.code)).into());
+    if brightness(&wmi)?.current != actual {
+        return Err(io::Error::other("The panel did not confirm the requested brightness").into());
     }
     Ok(())
 }
@@ -202,9 +201,13 @@ pub struct Disk {
     pub size: u64,
     pub health_status: u16,
     pub media_type: u16,
+    pub bus_type: Option<u16>,
+    pub firmware_version: Option<String>,
 }
 
 pub fn disks() -> Result<Vec<Disk>> {
     let wmi = WMIConnection::with_namespace_path("ROOT\\Microsoft\\Windows\\Storage")?;
-    Ok(wmi.raw_query("SELECT FriendlyName, Size, HealthStatus, MediaType FROM MSFT_PhysicalDisk")?)
+    Ok(wmi.raw_query(
+        "SELECT FriendlyName, Size, HealthStatus, MediaType, BusType, FirmwareVersion FROM MSFT_PhysicalDisk",
+    )?)
 }

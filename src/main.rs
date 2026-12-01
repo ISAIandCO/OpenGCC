@@ -7,7 +7,7 @@ mod platform;
 
 #[cfg(windows)]
 fn main() {
-    platform::run();
+    platform::bridge::run();
 }
 
 #[cfg(not(windows))]

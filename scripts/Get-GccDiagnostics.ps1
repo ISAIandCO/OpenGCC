@@ -1,21 +1,34 @@
 [CmdletBinding()]
-param([ValidateRange(0, 120)][int]$WatchSeconds = 0)
+param(
+    [ValidateRange(0, 120)][int]$WatchSeconds = 0,
+    [switch]$FirmwareSnapshot
+)
 
 $ErrorActionPreference = 'Stop'
 $pc = Get-CimInstance Win32_ComputerSystem
 $bios = Get-CimInstance Win32_BIOS
 $cpu = @(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name)
+$firmwareReaders = @()
+$firmwareReadError = $null
 $classes = foreach ($name in 'GB_WMIACPI_Get', 'GB_WMIACPI_Set', 'GB_WMIACPI_Event') {
     $class = Get-CimClass -Namespace root/WMI -ClassName $name -ErrorAction SilentlyContinue
     if ($class) {
         $active = $null
+        $instanceError = $null
         if ($name -ne 'GB_WMIACPI_Event') {
-            $instances = Get-CimInstance -Namespace root/WMI -ClassName $name -ErrorAction SilentlyContinue
-            $active = @($instances | Where-Object Active).Count
+            try {
+                $instances = @(Get-CimInstance -Namespace root/WMI -ClassName $name -Filter 'Active = TRUE' -ErrorAction Stop)
+                $active = $instances.Count
+                if ($name -eq 'GB_WMIACPI_Get') { $firmwareReaders = $instances }
+            } catch {
+                $instanceError = $_.Exception.Message
+                if ($name -eq 'GB_WMIACPI_Get') { $firmwareReadError = $instanceError }
+            }
         }
         [pscustomobject]@{
             Name = $class.CimClassName
             ActiveInstances = $active
+            InstanceError = $instanceError
             Methods = @($class.CimClassMethods | ForEach-Object Name | Sort-Object)
         }
     }
@@ -33,10 +46,53 @@ $report = [ordered]@{
     Classes = @($classes)
     Events = @()
 }
+if ($FirmwareSnapshot) {
+    $snapshot = [ordered]@{
+        ReadError = $firmwareReadError
+        Values = [ordered]@{}
+        MethodErrors = [ordered]@{}
+        FanCurve = @()
+    }
+    if ($firmwareReaders.Count -ne 1) {
+        if (!$snapshot.ReadError) { $snapshot.ReadError = 'Expected one active GB_WMIACPI_Get instance.' }
+    } else {
+        $reader = $firmwareReaders[0]
+        $methods = @(
+            'getCpuTemp', 'getGpuTemp1', 'getRpm1', 'getRpm2', 'GetCPUFanDuty', 'GetGPUFanDuty',
+            'GetAutoFanStatus', 'GetStepFanStatus', 'GetFixedFanStatus', 'GetFixedFanSpeed',
+            'GetNvThermalTarget', 'GetDynamicBoostStatus', 'GetAIBoostStatus', 'GetEcValueBoostStatus',
+            'GetChargePolicy', 'GetChargeStop', 'GetBrightness', 'GetTouchPad'
+        )
+        foreach ($method in $methods) {
+            try {
+                $response = Invoke-CimMethod -InputObject $reader -MethodName $method -ErrorAction Stop
+                $snapshot.Values[$method] = $response.Data
+            } catch {
+                $snapshot.MethodErrors[$method] = $_.Exception.Message
+            }
+        }
+        $snapshot.FanCurve = @(for ($index = 0; $index -lt 15; $index++) {
+            try {
+                $response = Invoke-CimMethod -InputObject $reader -MethodName GetFanIndexValue -Arguments @{ Index = [byte]$index } -ErrorAction Stop
+                [pscustomobject]@{
+                    Index = $index
+                    Temperature = $response.Temperture
+                    Duty = $response.Value
+                    Error = $null
+                }
+            } catch {
+                [pscustomobject]@{ Index = $index; Temperature = $null; Duty = $null; Error = $_.Exception.Message }
+            }
+        })
+    }
+    $report.FirmwareSnapshot = $snapshot
+}
 if ($WatchSeconds -gt 0 -and $classes.Name -contains 'GB_WMIACPI_Event') {
     $subscription = 'OpenGCC-' + [guid]::NewGuid().ToString('N')
-    Register-CimIndicationEvent -Namespace root/WMI -ClassName GB_WMIACPI_Event -SourceIdentifier $subscription | Out-Null
+    $registered = $false
     try {
+        Register-CimIndicationEvent -Namespace root/WMI -ClassName GB_WMIACPI_Event -SourceIdentifier $subscription | Out-Null
+        $registered = $true
         $deadline = [DateTime]::UtcNow.AddSeconds($WatchSeconds)
         while ([DateTime]::UtcNow -lt $deadline) {
             $pending = Wait-Event -SourceIdentifier $subscription -Timeout 1
@@ -48,9 +104,13 @@ if ($WatchSeconds -gt 0 -and $classes.Name -contains 'GB_WMIACPI_Event') {
                 Remove-Event -EventIdentifier $pending.EventIdentifier
             }
         }
+    } catch {
+        $report.EventReadError = $_.Exception.Message
     } finally {
-        Unregister-Event -SourceIdentifier $subscription
-        Remove-Event -SourceIdentifier $subscription -ErrorAction SilentlyContinue
+        if ($registered) {
+            Unregister-Event -SourceIdentifier $subscription
+            Remove-Event -SourceIdentifier $subscription -ErrorAction SilentlyContinue
+        }
     }
 }
 [pscustomobject]$report | ConvertTo-Json -Depth 6

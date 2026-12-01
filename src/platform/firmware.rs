@@ -4,21 +4,25 @@ use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::ptr::null;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError,
-    HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME,
+    GetLastError, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    CreateMutexW, GetSystemTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use wmi::{IWbemClassWrapper, Variant, WMIConnection};
 
 use super::devices::{self, DeviceAction, Devices, Disk};
 use super::{INSTANCE_MUTEX, WM_WORK, lighting, power, settings};
-use crate::model::{Curve, FanPoint, MAX_DUTY, POINTS, curve_len, safe_curve, supported_model};
+use crate::model::{
+    Curve, FanPoint, MAX_DUTY, POINTS, can_activate_curve, curve_len, safe_curve, supported_model,
+};
 
 const GET: &str = "GB_WMIACPI_Get";
 const SET: &str = "GB_WMIACPI_Set";
@@ -87,9 +91,11 @@ impl Binding {
         name: &str,
         args: &[(&str, Variant)],
     ) -> Result<Option<IWbemClassWrapper>> {
-        let input = self
-            .class
-            .get_method(name)?
+        let parameters = self.class.get_method(name)?;
+        if parameters.is_none() && !args.is_empty() {
+            return Err(io::Error::other(format!("{name}: missing ACPI input signature")).into());
+        }
+        let input = parameters
             .map(|method| {
                 let input = method.spawn_instance()?;
                 for (key, value) in args {
@@ -103,7 +109,11 @@ impl Binding {
 
     fn needs(&self, methods: &[&str]) -> Result<()> {
         for name in methods {
-            self.class.get_method(name)?;
+            if self.class.get_method(name)?.is_none() {
+                return Err(
+                    io::Error::other(format!("{name}: missing ACPI input signature")).into(),
+                );
+            }
         }
         Ok(())
     }
@@ -186,6 +196,25 @@ pub enum Mode {
     Fixed,
     Other,
 }
+
+impl Mode {
+    fn next_for_hotkey(self, on_ac: bool, validated_curve: bool) -> Self {
+        if !on_ac {
+            return if self == Self::Normal {
+                Self::Eco
+            } else {
+                Self::Normal
+            };
+        }
+        match self {
+            Self::Normal => Self::Maximum,
+            Self::Maximum | Self::Fixed if validated_curve => Self::Curve,
+            Self::Maximum | Self::Fixed | Self::Curve => Self::Gaming,
+            Self::Gaming => Self::Eco,
+            Self::Eco | Self::Other => Self::Normal,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FanState {
     auto: u16,
@@ -214,7 +243,6 @@ struct Firmware {
     get: Binding,
     set: Option<Binding>,
     write_error: Option<String>,
-    before_max: Mode,
 }
 
 impl Firmware {
@@ -228,7 +256,6 @@ impl Firmware {
             get,
             set: set.ok(),
             write_error,
-            before_max: Mode::Normal,
         })
     }
 
@@ -265,41 +292,50 @@ impl Firmware {
         Ok(())
     }
 
-    fn checked_value(&self, get: &str, set: &str, enabled: bool) -> Result<()> {
+    fn change_boost(&self, enabled: bool) -> Result<()> {
+        const GET_BOOST: &str = "GetDynamicBoostStatus";
+        const SET_BOOST: &str = "SetDynamicBoostStatus";
         self.authorize()?;
-        self.writer()?.needs(&[set])?;
-        let old = self.read(get)?;
+        self.writer()?.needs(&[SET_BOOST])?;
+        let old = self.read(GET_BOOST)?;
+        let expected = u16::from(enabled);
         if old > 1 {
-            return Err(io::Error::other("Unexpected firmware flag").into());
+            return Err(io::Error::other("Unexpected Dynamic Boost status").into());
         }
-        if old == u16::from(enabled) {
+        if old == expected {
             return Ok(());
         }
-        let result = (|| {
-            self.write(set, u8::from(enabled))?;
-            if self.read(get)? != u16::from(enabled) {
-                return Err(
-                    io::Error::other("Firmware did not confirm the requested setting").into(),
-                );
+        self.write(SET_BOOST, u8::from(enabled))?;
+        // The EC can publish the new Boost status after the WMI call returns.
+        let mut observed = self.read(GET_BOOST);
+        for _ in 0..7 {
+            if observed.as_ref().is_ok_and(|value| *value == expected) {
+                return Ok(());
             }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = self.write(set, old as u8);
+            thread::sleep(Duration::from_millis(75));
+            observed = self.read(GET_BOOST);
         }
-        result
+        if observed? != expected {
+            return Err(
+                io::Error::other("Firmware did not confirm the Dynamic Boost setting").into(),
+            );
+        }
+        Ok(())
     }
 
     fn fan_state(&self) -> Result<FanState> {
-        let state = FanState {
+        let mut state = FanState {
             auto: self.read("GetAutoFanStatus")?,
             step: self.read("GetStepFanStatus")?,
             fixed: self.read("GetFixedFanStatus")?,
             thermal: self.read("GetNvThermalTarget")?,
-            duty: self.read("GetFixedFanSpeed")?,
+            duty: 0,
         };
         if state.auto > 1 || state.step > 1 || state.fixed > 1 || state.thermal > 1 {
             return Err(io::Error::other("Unexpected fan flags").into());
+        }
+        if (state.auto, state.step, state.fixed, state.thermal) == (0, 1, 1, 0) {
+            state.duty = self.read("GetFixedFanSpeed")?;
         }
         Ok(state)
     }
@@ -328,6 +364,11 @@ impl Firmware {
         if settings::read_num("FanRestorePending") != Some(1) {
             return Ok(());
         }
+        self.restore_normal()?;
+        Ok(settings::write_num("FanRestorePending", 0)?)
+    }
+
+    fn restore_normal(&self) -> Result<()> {
         self.check_for_conflicts()?;
         self.fan_state()?;
         // Try each normal-mode flag even if an earlier call failed.
@@ -344,10 +385,10 @@ impl Firmware {
                 io::Error::other("Could not verify the firmware's normal cooling mode").into(),
             );
         }
-        Ok(settings::write_num("FanRestorePending", 0)?)
+        Ok(())
     }
 
-    fn change_fan(&mut self, mode: Mode, curve: Option<Curve>) -> Result<()> {
+    fn change_fan(&self, mode: Mode, curve: Option<Curve>) -> Result<()> {
         self.authorize()?;
         self.writer()?.needs(&[
             "SetFixedFanStatus",
@@ -380,7 +421,7 @@ impl Firmware {
             }
             None if mode == Mode::Curve => {
                 let current = self.read_curve()?;
-                if !safe_curve(&current, &current) {
+                if !can_activate_curve(&current) {
                     return Err(io::Error::other(
                         "Stored curve does not meet the safe cooling limits",
                     )
@@ -395,7 +436,14 @@ impl Firmware {
             if let (Some(proposed), Some(existing)) = (curve, previous_table) {
                 self.set_flags(Mode::Normal)?;
                 self.write_curve(existing, proposed)?;
+                if !matches!(power::supply(), Some((1, _))) {
+                    return Err(io::Error::other(
+                        "AC power was removed while updating the fan curve",
+                    )
+                    .into());
+                }
             }
+            self.check_for_conflicts()?;
             self.set_flags(mode)?;
             if requires_ac && !matches!(power::supply(), Some((1, _))) {
                 return Err(
@@ -408,30 +456,33 @@ impl Firmware {
             Ok::<_, Box<dyn std::error::Error>>(())
         })();
         if let Err(failure) = result {
-            self.restore_owned().map_err(|restore| {
+            let recovery = (|| {
+                self.restore_normal()?;
+                if let Some(previous) = previous_table {
+                    self.write_curve(self.read_curve()?, previous)?;
+                }
+                settings::write_num("FanRestorePending", 0)?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })();
+            recovery.map_err(|restore| {
                 io::Error::other(format!("{failure}; restore failed: {restore}"))
             })?;
-            if let Some(previous) = previous_table {
-                let current = self.read_curve()?;
-                self.write_curve(current, previous)?;
-            }
             return Err(failure);
         }
         Ok(())
     }
 
-    fn toggle_max(&mut self) -> Result<()> {
+    fn cycle_fan(&self) -> Result<Mode> {
         let current = self.fan_state()?.mode();
-        if current == Mode::Maximum {
-            self.change_fan(self.before_max, None)
-        } else {
-            self.before_max = if matches!(current, Mode::Fixed | Mode::Other) {
-                Mode::Normal
-            } else {
-                current
-            };
-            self.change_fan(Mode::Maximum, None)
-        }
+        let on_ac = matches!(power::supply(), Some((1, _)));
+        let validated_curve = on_ac
+            && matches!(current, Mode::Maximum | Mode::Fixed)
+            && self
+                .read_curve()
+                .is_ok_and(|curve| can_activate_curve(&curve));
+        let next = current.next_for_hotkey(on_ac, validated_curve);
+        self.change_fan(next, None)?;
+        Ok(next)
     }
 
     fn read_curve(&self) -> Result<Curve> {
@@ -454,6 +505,7 @@ impl Firmware {
     fn write_curve(&self, before: Curve, after: Curve) -> Result<()> {
         for (index, (old, new)) in before.iter().zip(after).enumerate() {
             if *old != new {
+                self.check_for_conflicts()?;
                 self.writer()?.call(
                     &self.wmi,
                     "SetFanIndexValue",
@@ -463,6 +515,8 @@ impl Firmware {
                         ("Value", Variant::UI1(new.duty)),
                     ],
                 )?;
+                // The OEM writer lets the EC settle after each slot update.
+                thread::sleep(Duration::from_millis(900));
             }
         }
         if self.read_curve()? != after {
@@ -535,13 +589,18 @@ impl Firmware {
                 }),
             charge: match self.read("GetChargePolicy").ok() {
                 Some(0) => Some(100),
-                Some(4) => self.read("GetChargeStop").ok(),
+                Some(4) => self
+                    .read("GetChargeStop")
+                    .ok()
+                    .filter(|v| (1..=100).contains(v)),
                 _ => None,
             },
+            ..Telemetry::default()
         }
     }
 }
 
+#[derive(Default)]
 pub struct Telemetry {
     pub cpu: Option<u16>,
     pub gpu: Option<u16>,
@@ -552,15 +611,53 @@ pub struct Telemetry {
     pub mode: Option<Mode>,
     pub boost: Option<bool>,
     pub charge: Option<u16>,
+    pub cpu_load: Option<u16>,
+    pub memory: Option<u16>,
 }
 
 pub fn saved_curve() -> Option<Curve> {
-    let raw = settings::read_bytes::<{ POINTS * 2 }>("UserCurve")?;
+    decode_curve(settings::read_bytes("UserCurve")?)
+}
+
+pub fn oem_cached_curve() -> Option<Curve> {
+    decode_curve(settings::oem_cached_curve()?)
+}
+
+fn decode_curve(raw: [u8; POINTS * 2]) -> Option<Curve> {
     let curve = std::array::from_fn(|i| FanPoint {
         temperature: raw[i * 2],
         duty: raw[i * 2 + 1],
     });
     curve_len(&curve).map(|_| curve)
+}
+
+fn cpu_times() -> Option<[u64; 3]> {
+    let mut idle: FILETIME = unsafe { std::mem::zeroed() };
+    let mut kernel = idle;
+    let mut user = idle;
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    Some(
+        [idle, kernel, user]
+            .map(|stamp| (u64::from(stamp.dwHighDateTime) << 32) | u64::from(stamp.dwLowDateTime)),
+    )
+}
+
+fn cpu_usage(before: [u64; 3], now: [u64; 3]) -> Option<u16> {
+    let idle = now[0].checked_sub(before[0])?;
+    // Windows includes idle time in the kernel counter.
+    let total = now[1]
+        .checked_sub(before[1])?
+        .checked_add(now[2].checked_sub(before[2])?)?;
+    let busy = total.checked_sub(idle)?;
+    (total != 0).then(|| ((u128::from(busy) * 100) / u128::from(total)) as u16)
+}
+
+fn memory() -> Option<u16> {
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = size_of_val(&memory) as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.dwMemoryLoad as u16)
 }
 
 pub enum Command {
@@ -695,9 +792,18 @@ pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
         let mut firmware: Option<Firmware> = None;
         let mut watcher: Option<Child> = None;
         let mut target = false;
+        let mut last_cpu_sample = None;
         for command in commands {
             let quit = matches!(command, Command::Quit);
-            let result = handle(command, &mut firmware, &mut watcher, &mut target);
+            let mut result = handle(command, &mut firmware, &mut watcher, &mut target);
+            if let Ok(Reply::Telemetry(telemetry)) = &mut result {
+                telemetry.cpu_load = cpu_times().and_then(|now| {
+                    last_cpu_sample
+                        .replace(now)
+                        .and_then(|before| cpu_usage(before, now))
+                });
+                telemetry.memory = memory();
+            }
             if settings::read_num("FanRestorePending") != Some(1)
                 && let Some(mut child) = watcher.take()
             {
@@ -727,15 +833,10 @@ fn handle(
     if matches!(command, Command::Probe) {
         let identity = machine()?;
         *target = identity.target();
-        let before_max = firmware
-            .as_ref()
-            .map(|f| f.before_max)
-            .unwrap_or(Mode::Normal);
         let mut reason = None;
         *firmware = if *target {
             match Firmware::connect() {
-                Ok(mut found) => {
-                    found.before_max = before_max;
+                Ok(found) => {
                     reason = found.write_error.clone();
                     Some(found)
                 }
@@ -762,6 +863,14 @@ fn handle(
         return Ok(Reply::Quit);
     }
     match command {
+        Command::Sample => {
+            return Ok(Reply::Telemetry(
+                firmware
+                    .as_ref()
+                    .map(Firmware::telemetry)
+                    .unwrap_or_default(),
+            ));
+        }
         Command::System(action) => return Ok(Reply::System(devices::controls(action)?)),
         Command::Disks => return Ok(Reply::Disks(devices::disks()?)),
         Command::Lighting(change) => {
@@ -782,10 +891,9 @@ fn handle(
         _ => {}
     }
     let f = firmware
-        .as_mut()
+        .as_ref()
         .ok_or_else(|| io::Error::other("AORUS ACPI WMI is unavailable"))?;
     match command {
-        Command::Sample => return Ok(Reply::Telemetry(f.telemetry())),
         Command::Curve => return Ok(Reply::Curve(f.read_curve()?)),
         Command::Fan(mode, curve) => {
             if mode != Mode::Normal {
@@ -805,12 +913,9 @@ fn handle(
         Command::FanKey => {
             f.authorize()?;
             ensure_watcher(watcher)?;
-            f.toggle_max()?;
-            return Ok(Reply::FanKey(f.fan_state()?.mode()));
+            return Ok(Reply::FanKey(f.cycle_fan()?));
         }
-        Command::Boost(enabled) => {
-            f.checked_value("GetDynamicBoostStatus", "SetDynamicBoostStatus", enabled)?
-        }
+        Command::Boost(enabled) => f.change_boost(enabled)?,
         Command::Charge(percent) => f.charge_limit(percent)?,
         Command::DisplayOff => {
             f.authorize()?;
@@ -819,9 +924,41 @@ fn handle(
         Command::Safe => f.restore_owned()?,
         Command::Quit
         | Command::Probe
+        | Command::Sample
         | Command::System(_)
         | Command::Disks
         | Command::Lighting(_) => unreachable!(),
     }
     Ok(Reply::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_usage_uses_only_valid_sample_deltas() {
+        assert_eq!(cpu_usage([100, 100, 100], [150, 175, 125]), Some(50));
+        assert_eq!(cpu_usage([100, 100, 100], [150, 150, 100]), Some(0));
+        assert_eq!(cpu_usage([100, 100, 100], [100, 150, 100]), Some(100));
+        assert_eq!(cpu_usage([100; 3], [100; 3]), None);
+        assert_eq!(cpu_usage([100; 3], [99, 150, 100]), None);
+        assert_eq!(cpu_usage([100; 3], [200, 150, 100]), None);
+    }
+
+    #[test]
+    fn fan_hotkey_traverses_the_available_oem_modes() {
+        let next = |mode: Mode| mode.next_for_hotkey(true, true);
+        assert_eq!(next(Mode::Normal), Mode::Maximum);
+        assert_eq!(next(Mode::Maximum), Mode::Curve);
+        assert_eq!(next(Mode::Fixed), Mode::Curve);
+        assert_eq!(next(Mode::Curve), Mode::Gaming);
+        assert_eq!(next(Mode::Gaming), Mode::Eco);
+        assert_eq!(next(Mode::Eco), Mode::Normal);
+        assert_eq!(next(Mode::Other), Mode::Normal);
+        assert_eq!(Mode::Maximum.next_for_hotkey(true, false), Mode::Gaming);
+        assert_eq!(Mode::Normal.next_for_hotkey(false, true), Mode::Eco);
+        assert_eq!(Mode::Eco.next_for_hotkey(false, true), Mode::Normal);
+        assert_eq!(Mode::Fixed.next_for_hotkey(false, true), Mode::Normal);
+    }
 }

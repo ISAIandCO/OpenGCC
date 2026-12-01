@@ -1,6 +1,6 @@
 [package]
 name = "opengcc"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -43,6 +43,7 @@ windows = { version = "=0.62.2", features = [
   "Win32_System_WinRT",
 ] }
 serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "1.0"
 futures = "=0.3.34"
 wmi = "=0.18.0"
 

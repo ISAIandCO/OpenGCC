@@ -92,8 +92,8 @@ fn identify(device: &Device) -> Option<Controller> {
     match (ids.ProductID, caps.FeatureReportByteLength) {
         (0x7a3c..=0x7a3e, 264) => Some(Controller::Ione),
         (pid @ (0x7a38 | 0x7a3a..=0x7a3b | 0x7a3f..=0x7a41 | 0x7a5a), 9) => Some(Controller::Ite {
-            zone: pid == 0x7a5a,
-            white: matches!(pid, 0x7a3a | 0x7a40 | 0x7a41),
+            zone: matches!(pid, 0x7a41 | 0x7a5a),
+            white: matches!(pid, 0x7a3a | 0x7a40),
         }),
         _ => None,
     }
@@ -214,9 +214,12 @@ fn read(device: &Device, kind: Controller) -> io::Result<Vec<u8>> {
         Controller::Ione => data[0] == 7 && data[10] <= 20 && data[12] <= 100,
     };
     if !valid {
-        return Err(io::Error::other(
-            "Keyboard firmware returned an unrecognized profile",
-        ));
+        let message = if matches!(kind, Controller::Ite { zone: true, .. }) {
+            "The zoned RGB keyboard returned an unrecognized effect profile"
+        } else {
+            "Keyboard firmware returned an unrecognized profile"
+        };
+        return Err(io::Error::other(message));
     }
     Ok(data)
 }

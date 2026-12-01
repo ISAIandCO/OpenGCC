@@ -134,41 +134,70 @@ pub struct FanPoint {
 }
 pub type Curve = [FanPoint; POINTS];
 
-pub fn curve_len(curve: &Curve) -> Option<usize> {
-    let len = curve
+fn curve_shape(curve: &Curve) -> Option<(usize, usize)> {
+    let slots = curve
         .iter()
-        .position(|p| *p == FanPoint::default())
-        .unwrap_or(POINTS);
-    if len < 2 || curve[len..].iter().any(|p| *p != FanPoint::default()) {
+        .rposition(|p| *p != FanPoint::default())
+        .map_or(0, |index| index + 1);
+    if slots < 2 {
         return None;
     }
-    let points = &curve[..len];
+    let points = &curve[..slots];
     if points
         .iter()
-        .any(|p| !(20..=100).contains(&p.temperature) || p.duty > MAX_DUTY)
-        || points.windows(2).any(|p| {
-            p[0].temperature > p[1].temperature
-                || p[0].duty > p[1].duty
-                || (p[0].temperature == p[1].temperature && p[0] != p[1])
-        })
+        .any(|p| p.temperature > 100 || p.duty > MAX_DUTY)
+        || points[1..].contains(&FanPoint::default())
+        || points
+            .windows(2)
+            .any(|p| p[0].temperature > p[1].temperature)
     {
         return None;
     }
-    Some(len)
+    // The EC keeps spare slots at the last temperature, with individual duty values.
+    let last = points[slots - 1].temperature;
+    let terminal = points.partition_point(|point| point.temperature < last);
+    if terminal == 0
+        || points[..=terminal].windows(2).any(|p| {
+            p[0].duty > p[1].duty || (p[0].temperature == p[1].temperature && p[0] != p[1])
+        })
+        || points[terminal..]
+            .iter()
+            .any(|point| point.duty < points[terminal - 1].duty)
+    {
+        return None;
+    }
+    Some((terminal + 1, slots))
+}
+
+pub fn curve_len(curve: &Curve) -> Option<usize> {
+    curve_shape(curve).map(|(len, _)| len)
+}
+
+fn holds_duty(points: &[FanPoint], len: usize, temperature: u8, duty: u8) -> bool {
+    points[..len]
+        .iter()
+        .position(|p| p.temperature <= temperature && p.duty >= duty)
+        .is_some_and(|index| points[index..].iter().all(|p| p.duty >= duty))
+}
+
+pub fn can_activate_curve(curve: &Curve) -> bool {
+    let Some((len, slots)) = curve_shape(curve) else {
+        return false;
+    };
+    let points = &curve[..slots];
+    // The validated FB0F OEM table holds 226–227 PWM from 75 °C.
+    holds_duty(points, len, 75, 226) || holds_duty(points, len, 85, MAX_DUTY)
 }
 
 pub fn safe_curve(before: &Curve, after: &Curve) -> bool {
-    let Some(len) = curve_len(before) else {
+    let Some((len, slots)) = curve_shape(before) else {
         return false;
     };
-    if curve_len(after) != Some(len) {
+    if curve_shape(after) != Some((len, slots)) {
         return false;
     }
-    let point = after[..len]
-        .iter()
-        .find(|p| p.temperature <= 85 && p.duty == MAX_DUTY);
-    point.is_some()
-        && before[..len]
+    holds_duty(&after[..slots], len, 85, MAX_DUTY)
+        && before[..slots]
             .iter()
             .zip(after)
             .all(|(old, new)| new.temperature <= old.temperature && new.duty >= old.duty)
@@ -181,20 +210,30 @@ pub fn move_curve_point(
     temperature: u8,
     duty: u8,
 ) -> bool {
-    let Some(len) = curve_len(original) else {
+    let Some((len, slots)) = curve_shape(original) else {
         return false;
     };
-    if curve_len(draft) != Some(len) || index >= len {
+    if curve_shape(draft) != Some((len, slots)) || index >= len {
         return false;
     }
+    let end = if index + 1 == len { slots } else { index + 1 };
     let previous = index.checked_sub(1).map(|p| draft[p]);
     let next = (index + 1 < len).then(|| draft[index + 1]);
-    let min_t = previous.map_or(20, |p| p.temperature.saturating_add(1));
+    let min_t = previous.map_or(0, |p| p.temperature.saturating_add(1));
     let max_t = original[index]
         .temperature
         .min(next.map_or(100, |p| p.temperature.saturating_sub(1)));
-    let min_d = original[index].duty.max(previous.map_or(0, |p| p.duty));
-    let max_d = next.map_or(MAX_DUTY, |p| p.duty);
+    let min_d = original[index..end]
+        .iter()
+        .map(|p| p.duty)
+        .max()
+        .unwrap_or(0)
+        .max(previous.map_or(0, |p| p.duty));
+    let max_d = draft[end..slots]
+        .iter()
+        .map(|p| p.duty)
+        .min()
+        .unwrap_or(MAX_DUTY);
     if min_t > max_t || min_d > max_d {
         return false;
     }
@@ -205,7 +244,7 @@ pub fn move_curve_point(
     if next_point == draft[index] {
         return false;
     }
-    draft[index] = next_point;
+    draft[index..end].fill(next_point);
     true
 }
 
@@ -397,6 +436,39 @@ mod tests {
         );
         assert!(safe_curve(&baseline, &draft));
         assert!(!move_curve_point(&baseline, &mut draft, 3, 80, 190));
+    }
+
+    #[test]
+    fn gcc_terminal_padding_is_part_of_the_safe_curve() {
+        let terminal = FanPoint {
+            temperature: 75,
+            duty: 226,
+        };
+        let mut current = [terminal; POINTS];
+        for (point, (temperature, duty)) in
+            current
+                .iter_mut()
+                .zip([(19, 0), (36, 0), (50, 9), (59, 38), (65, 84), (71, 146)])
+        {
+            *point = FanPoint { temperature, duty };
+        }
+        current[6].duty = 227;
+        assert_eq!(curve_len(&current), Some(7));
+        assert!(can_activate_curve(&current));
+        assert!(!safe_curve(&current, &current));
+        let mut too_low = current;
+        too_low[14].duty = 225;
+        assert!(!can_activate_curve(&too_low));
+        let mut draft = current;
+        draft[6].duty = MAX_DUTY;
+        assert!(!safe_curve(&current, &draft));
+        draft = current;
+        assert!(move_curve_point(&current, &mut draft, 6, 74, MAX_DUTY));
+        assert!(safe_curve(&current, &draft));
+        assert!(draft[6..].iter().all(|point| *point == draft[6]));
+        draft[14] = FanPoint::default();
+        assert!(!safe_curve(&current, &draft));
+        assert_eq!(curve_len(&Curve::default()), None);
     }
 
     #[test]

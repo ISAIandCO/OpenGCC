@@ -25,41 +25,45 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       RUSTFLAGS: -C link-arg=/Brepro
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: rustup show active-toolchain
+      - run: dotnet --version
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo rustc --locked --release -- -C link-arg=/DEBUG:NONE
-      - name: Verify identical release binaries from independent build directories
+      - name: Build and smoke-test the WinUI bundle
+        shell: pwsh
+        run: .\scripts\Build-OpenGCC.ps1 -SmokeTest
+      - name: Verify identical Rust binaries from independent build directories
         shell: pwsh
         run: |
-          cargo rustc --locked --release --target-dir target/rebuild -- -C link-arg=/DEBUG:NONE
+          cargo rustc --locked --release --bin OpenGCC --target-dir target/rebuild -- -C link-arg=/DEBUG:NONE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $original = (Get-FileHash target/release/OpenGCC.exe).Hash
           $rebuilt = (Get-FileHash target/rebuild/release/OpenGCC.exe).Hash
           if ($original -ne $rebuilt) { throw 'Independent release builds produced different executable hashes.' }
-      - name: Launch native GUI and verify exit
-        shell: pwsh
-        run: |
-          $smoke = Start-Process ./target/release/OpenGCC.exe -ArgumentList '--smoke-test' -PassThru
-          if (!$smoke.WaitForExit(20000)) {
-            Stop-Process -Id $smoke.Id -Force
-            throw 'OpenGCC smoke test timed out.'
-          }
-          if ($smoke.ExitCode -ne 0) { throw "OpenGCC exited with $($smoke.ExitCode)." }
-      - name: Package portable Windows x64 build
+      - name: Verify per-user install, update and removal
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -Path dist/bundle -ItemType Directory -Force | Out-Null
-          Copy-Item target/release/OpenGCC.exe, README.md, LICENSE, docs, scripts dist/bundle -Recurse
-          $fixedTime = [datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-          Get-ChildItem dist/bundle -Recurse | ForEach-Object { $_.LastWriteTimeUtc = $fixedTime }
-          Compress-Archive -Path dist/bundle/* -DestinationPath dist/OpenGCC-windows-x64.zip
-          $sha = (Get-FileHash dist/OpenGCC-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -Encoding ascii dist/SHA256SUMS.txt "$sha  OpenGCC-windows-x64.zip"
+          Expand-Archive -LiteralPath dist/OpenGCC-windows-x64.zip -DestinationPath dist/verify
+          $installer = '.\dist\verify\scripts\Install-OpenGCC.ps1'
+          $app = & $installer
+          try {
+            $smoke = Start-Process -FilePath $app -WorkingDirectory $env:RUNNER_TEMP -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru
+            if (!$smoke.WaitForExit(30000)) {
+              Stop-Process -Id $smoke.Id -Force
+              throw 'Installed OpenGCC smoke test timed out.'
+            }
+            if ($smoke.ExitCode -ne 0) { throw "Installed OpenGCC smoke failed ($($smoke.ExitCode))." }
+            $updated = & $installer
+            if ($app -ne $updated -or !(Test-Path -LiteralPath $app -PathType Leaf)) { throw 'Upgrade did not preserve the program path.' }
+          } finally {
+            & $installer -Uninstall
+          }
+          if (Test-Path -LiteralPath $app) { throw 'Installed program still exists after uninstall.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: OpenGCC-windows-x64
@@ -97,5 +101,5 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) {
             throw "Tag must match Cargo.toml ($tag)."
           }
-          gh release create $tag dist/OpenGCC-windows-x64.zip dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "OpenGCC $version Preview" --notes "Windows x64 portable preview. See README and the compatibility matrix for SE4 hardware verification status."
+          gh release create $tag dist/OpenGCC-windows-x64.zip dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "OpenGCC $version Preview" --notes "Windows x64 WinUI 3 preview with portable launch and per-user installation. See README and the compatibility matrix for SE4 hardware verification status."
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
