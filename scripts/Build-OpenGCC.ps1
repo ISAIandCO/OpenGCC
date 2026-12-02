@@ -1,10 +1,11 @@
 [CmdletBinding()]
-param([switch]$SmokeTest)
+param([switch]$SmokeTest, [string]$SevenZipArchive, [string]$OutputDirectory)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$dist = (New-Item -ItemType Directory -Path (Join-Path $repo 'dist') -Force).FullName
+if (!$OutputDirectory) { $OutputDirectory = Join-Path $repo 'dist' }
+$dist = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 $stage = Join-Path $dist ('.build-' + [guid]::NewGuid().ToString('N'))
 $bundle = Join-Path $stage 'bundle'
 $zipName = 'OpenGCC-windows-x64.zip'
@@ -45,15 +46,21 @@ try {
 
     $cargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     Copy-Item -LiteralPath (Join-Path $cargoTarget 'release\OpenGCC.exe') -Destination (Join-Path $bundle 'OpenGCC.Backend.exe')
+    & (Join-Path $repo 'scripts/Build-HardwareMsi.ps1') -Backend (Join-Path $bundle 'OpenGCC.Backend.exe') -Destination (Join-Path $bundle 'OpenGCC.Hardware.msi') -Version $version
     Copy-Item -LiteralPath 'README.md', 'LICENSE' -Destination $bundle
     Copy-Item -LiteralPath 'docs' -Destination $bundle -Recurse
     $bundleScripts = (New-Item -ItemType Directory -Path (Join-Path $bundle 'scripts')).FullName
     Copy-Item -LiteralPath 'scripts/Get-GccDiagnostics.ps1', 'scripts/Import-GccComponents.ps1', 'scripts/Install-OpenGCC.ps1' -Destination $bundleScripts
 
     $extractorVersion = '26.06'
-    $extractorArchive = Join-Path $stage '7z2606-x64.exe'
+    $extractorArchive = if ($SevenZipArchive) {
+        (Resolve-Path -LiteralPath $SevenZipArchive).Path
+    } else {
+        $download = Join-Path $stage '7z2606-x64.exe'
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "https://github.com/ip7z/7zip/releases/download/$extractorVersion/7z2606-x64.exe" -OutFile $download
+        $download
+    }
     $extractor = (New-Item -ItemType Directory -Path (Join-Path $bundle 'tools\7zip')).FullName
-    Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "https://github.com/ip7z/7zip/releases/download/$extractorVersion/7z2606-x64.exe" -OutFile $extractorArchive
     if ((Get-FileHash -LiteralPath $extractorArchive -Algorithm SHA256).Hash -ne '9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC') {
         throw 'Unexpected SHA-256 for the 7-Zip distribution.'
     }

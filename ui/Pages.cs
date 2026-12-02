@@ -109,7 +109,7 @@ internal sealed partial class MainWindow
         var plan = Text();
         var profile = Choices(T("Windows power profile", "Профиль питания Windows"),
             [T("Balanced", "Баланс"), T("Performance", "Производительность"), T("Battery saver", "Экономия"), T("Custom", "Пользовательский")],
-            system.Number("profile") ?? 0);
+            system.Number("profile") ?? -1);
         var custom = new StackPanel { Spacing = 6 };
         var settings = new[]
         {
@@ -132,18 +132,20 @@ internal sealed partial class MainWindow
         profile.SelectionChanged += (_, _) =>
         {
             custom.Visibility = profile.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
+            UpdateControls();
         };
         power.Children.Add(plan);
         power.Children.Add(profile);
         power.Children.Add(custom);
         power.Children.Add(ActionButton(T("Apply profile", "Применить профиль"), async () =>
         {
-            if (profile.SelectedIndex < 0 || settings.Any(box => double.IsNaN(box.Value))) return;
+            if (profile.SelectedIndex < 0 || profile.SelectedIndex == 3 && settings.Any(box => !double.IsFinite(box.Value))) return;
             int[] values = profile.SelectedIndex == 3 ? settings.Select(box => (int)box.Value).ToArray() : PowerPresets[profile.SelectedIndex];
             await RunAsync("power", values, data => system = data, T("Power profile applied.", "Профиль питания применён."));
-        }, () => ready, true));
+        }, () => ready && profile.SelectedIndex >= 0, true));
         power.Children.Add(ActionButton(T("Restore previous plan", "Вернуть прежний план"),
-            () => RunAsync("powerRestore", null, data => system = data, T("Windows plan restored.", "План Windows восстановлен.")), () => ready));
+            () => RunAsync("powerRestore", null, data => system = data, T("Windows plan restored.", "План Windows восстановлен.")),
+            () => ready && system.Flag("managed_plan") == true));
         var charge = Choices(T("Charge limit", "Предел заряда"), ["60%", "80%", "100%"]);
         var setCharge = FollowSelection(charge);
         var chargeNow = Text();
@@ -233,7 +235,7 @@ internal sealed partial class MainWindow
         {
             updateScenarios();
             plan.Text = T("Active plan", "Активный план") + " · " + (system.Text("plan") ?? "—");
-            setProfile(system.Number("profile") ?? 0);
+            setProfile(system.Number("profile") ?? -1);
             FillProfile();
             chargeNow.Text = T("Firmware limit", "Предел в прошивке") + " · " + Reading(telemetry, "charge", "%");
             setCharge(telemetry.Number("charge") switch { 60 => 0, 80 => 1, 100 => 2, _ => -1 });
@@ -250,6 +252,7 @@ internal sealed partial class MainWindow
                 if (preset < 0) setCustomTemperature(actual);
                 setTemperature(preset < 0 ? temperaturePresets.Length : preset);
             }
+            else setTemperature(-1);
             boostNow.Text = "NVIDIA Dynamic Boost · " + FlagLabel(telemetry.Flag("boost"));
             setBoost(telemetry.Flag("boost") switch { true => 1, false => 2, _ => -1 });
             nvidiaPanel.Visibility = machine.Flag("target") == true ? Visibility.Visible : Visibility.Collapsed;
@@ -426,24 +429,6 @@ internal sealed partial class MainWindow
         firmware.Children.Add(ActionButton(T("Check access again", "Проверить доступ ещё раз"),
             async () => { await RunAsync("probe", null, data => machine = data); await RefreshAsync(); }, () => ready));
         var refreshComponentSetup = AddComponentSetup(firmware);
-        var elevate = ActionButton(T("Allow firmware access for this session", "Разрешить доступ к прошивке на этот сеанс"), () => RunExclusiveAsync(async () =>
-        {
-            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-            var sid = identity.User?.Value ?? throw new InvalidOperationException("Windows could not identify this user.");
-            var nonce = System.Security.Cryptography.RandomNumberGenerator.GetHexString(64);
-            var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "OpenGCC.Backend.exe"))
-            {
-                UseShellExecute = true,
-                Verb = "runas"
-            };
-            start.ArgumentList.Add("--hardware-helper");
-            start.ArgumentList.Add(sid);
-            start.ArgumentList.Add(nonce);
-            using var helper = Process.Start(start) ?? throw new InvalidOperationException("The hardware session did not start.");
-            machine = await backend.CallAsync("helperConnect", new object[] { helper.Id, nonce });
-            system = (await backend.CallAsync("state")).Property("system");
-        }, sampleAfter: true), () => ready && NeedsElevation && system.Text("conflict") is null);
-        firmware.Children.Add(elevate);
         firmware.Children.Add(ActionButton(T("Enable hardware control", "Включить управление оборудованием"),
             () => RunAsync("hardwareAccess", true, data => system = data),
             () => ready && machine.Flag("writable") == true && system.Text("conflict") is null && system.Flag("access") != true, true));
@@ -454,7 +439,6 @@ internal sealed partial class MainWindow
         {
             detail.Text = AccessStatus();
             refreshComponentSetup();
-            elevate.Visibility = NeedsElevation ? Visibility.Visible : Visibility.Collapsed;
         };
     }
 

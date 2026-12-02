@@ -4,6 +4,7 @@ param(
     [Parameter(ParameterSetName = 'Extract')][switch]$DirectNotebook,
     [Parameter(ParameterSetName = 'Extract')][string]$SevenZip,
     [Parameter(ParameterSetName = 'Extract')][ValidatePattern('^[A-Za-z]{3}[0-9A-Fa-f]{4}$')][string]$PanelId,
+    [Parameter(ParameterSetName = 'Extract')][switch]$ColorOnly,
     [Parameter(ParameterSetName = 'Extract')][switch]$SkipColor,
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$InstallWmi,
     [Parameter(Mandatory, ParameterSetName = 'Remove')][switch]$RemoveWmi
@@ -138,9 +139,29 @@ $localData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { throw 'LOCALAPP
 $root = Join-Path $localData 'OpenGCC'
 $hardwareDir = Join-Path $root "vendor/$version"
 $mof = Join-Path $hardwareDir 'acpimof.dll'
-if ($DirectNotebook -and -not $Archive -and (Test-Path -LiteralPath $mof -PathType Leaf) -and
-    (Get-FileHash -LiteralPath $mof -Algorithm SHA256).Hash -eq $mofHash) {
-    Write-Output "ACPI schema: $mof"
+$colorDir = if ($PanelId -and -not $SkipColor) { Join-Path $root "color/$PanelId" }
+$inventory = if ($colorDir) { Join-Path $hardwareDir "$PanelId-profiles.txt" }
+
+function Test-ColorCache {
+    if (-not $colorDir) { return $true }
+    if (-not (Test-Path -LiteralPath $inventory -PathType Leaf)) { return $false }
+    $entries = @(Get-Content -LiteralPath $inventory -Encoding ASCII)
+    if ($entries.Count -eq 1 -and $entries[0] -eq 'no OEM profiles') { return $true }
+    if ($entries.Count -lt 2 -or $entries[-1] -ne 'complete') { return $false }
+    foreach ($entry in $entries[0..($entries.Count - 2)]) {
+        if ($entry -notmatch '^(D(?:5800|6000|6500|6800)\.icm) ([0-9A-F]{64})$') { return $false }
+        $profile = Join-Path $colorDir $Matches[1]
+        if (-not (Test-Path -LiteralPath $profile -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $profile -Algorithm SHA256).Hash -ne $Matches[2]) { return $false }
+    }
+    return $true
+}
+
+if ($ColorOnly -and !$colorDir) { return }
+if ($DirectNotebook -and -not $Archive -and (Test-ColorCache) -and
+    ($ColorOnly -or ((Test-Path -LiteralPath $mof -PathType Leaf) -and (Get-FileHash -LiteralPath $mof).Hash -eq $mofHash))) {
+    if ($colorDir -and (Test-Path -LiteralPath $colorDir -PathType Container)) { Write-Output "Panel $PanelId profiles: $colorDir" }
+    if (!$ColorOnly) { Write-Output "ACPI schema: $mof" }
     return
 }
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('OpenGCC-' + [guid]::NewGuid().ToString('N'))
@@ -168,7 +189,8 @@ try {
         $notebook = Join-Path $temp $notebookName
     }
     Assert-Hash $notebook $notebookHash
-    $names = @('acpimof.dll')
+    $names = @()
+    if (!$ColorOnly) { $names += 'acpimof.dll' }
     if ($PanelId -and -not $SkipColor) {
         $PanelId = $PanelId.ToUpperInvariant()
         $names += "color/15/$PanelId/D5800.icm", "color/15/$PanelId/D6000.icm",
@@ -176,24 +198,32 @@ try {
     }
     Expand-Selected $notebook $temp $names
     $source = Join-Path $temp 'acpimof.dll'
-    Assert-Hash $source $mofHash
+    if (!$ColorOnly) { Assert-Hash $source $mofHash }
+    [IO.Directory]::CreateDirectory($hardwareDir) | Out-Null
     if ($PanelId -and -not $SkipColor) {
         $profileSource = Join-Path $temp "color/15/$PanelId"
         $profiles = @(if (Test-Path -LiteralPath $profileSource) {
             Get-ChildItem -LiteralPath $profileSource -File -Filter 'D*.icm'
         })
         if ($profiles.Count -gt 0) {
-            $colorDir = Join-Path $root "color/$PanelId"
             [IO.Directory]::CreateDirectory($colorDir) | Out-Null
-            foreach ($profile in $profiles) { Copy-Item -LiteralPath $profile.FullName -Destination $colorDir -Force }
+            $entries = foreach ($profile in $profiles) {
+                Copy-Item -LiteralPath $profile.FullName -Destination $colorDir -Force
+                $profile.Name + ' ' + (Get-FileHash -LiteralPath $profile.FullName -Algorithm SHA256).Hash
+            }
+            Set-Content -LiteralPath $inventory -Value (@($entries) + 'complete') -Encoding ASCII
             Write-Output "Panel $PanelId profiles: $colorDir"
         } else {
+            Set-Content -LiteralPath $inventory -Value 'no OEM profiles' -Encoding ASCII
             Write-Warning "The notebook package has no matching 15-inch color profiles for $PanelId."
         }
     }
-    [IO.Directory]::CreateDirectory($hardwareDir) | Out-Null
-    Copy-Item -LiteralPath $source -Destination $mof -Force
-    Write-Output "ACPI schema: $mof"
+    if (!$ColorOnly) { Copy-Item -LiteralPath $source -Destination $mof -Force }
+    if (!$ColorOnly) { Write-Output "ACPI schema: $mof" }
 } finally {
-    Remove-Item -LiteralPath $temp -Recurse -Force
+    $item = Get-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.Parent.FullName -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\','/') -and
+        $item.Name -match '^OpenGCC-[0-9a-f]{32}$' -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force
+    }
 }

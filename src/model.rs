@@ -295,7 +295,9 @@ pub fn hid_action(report: &[u8]) -> Option<Hotkey> {
         [4, 0, 0, 0x7d] => Some(Hotkey::BrightnessDown),
         [4, 0, 0, 0x7e] => Some(Hotkey::BrightnessUp),
         [4, 0, 0, 0x81] => Some(Hotkey::Touchpad),
-        [4, 1, _, _] | [4, 4, 2, 0] | [4, 4, 2, 1] | [4, 4, 2, 2] => Some(Hotkey::KeyboardLight),
+        [4, 1, 0 | 24 | 25 | 32 | 50, 0] | [4, 9, 2, 0..=2] | [4, 0xa0, 0, 0 | 24 | 32 | 50] => {
+            Some(Hotkey::KeyboardLight)
+        }
         _ => None,
     }
 }
@@ -365,7 +367,12 @@ mod tests {
             assert_eq!(hid_action(&[4, 0, 0, code]), Some(key));
             assert_eq!(hid_action(&[0, 0, 0, code]), None);
         }
-        assert_eq!(hid_action(&[4, 1, 0, 0]), Some(Hotkey::KeyboardLight));
+        for report in [[4, 1, 0, 0], [4, 1, 32, 0], [4, 9, 2, 2], [4, 0xa0, 0, 24]] {
+            assert_eq!(hid_action(&report), Some(Hotkey::KeyboardLight));
+        }
+        for unrelated in [[4, 4, 2, 2], [4, 1, 3, 0], [4, 9, 2, 3]] {
+            assert_eq!(hid_action(&unrelated), None);
+        }
     }
 
     #[test]

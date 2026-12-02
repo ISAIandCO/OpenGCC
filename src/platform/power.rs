@@ -53,14 +53,13 @@ fn active() -> io::Result<GUID> {
     Ok(guid)
 }
 
-pub fn active_name() -> io::Result<String> {
-    let guid = active()?;
+fn scheme_name(guid: &GUID) -> io::Result<String> {
     let mut name = [0u16; 256];
     let mut size = size_of_val(&name) as u32;
     check(unsafe {
         PowerReadFriendlyName(
             null_mut(),
-            &guid,
+            guid,
             null(),
             null(),
             name.as_mut_ptr().cast(),
@@ -71,15 +70,37 @@ pub fn active_name() -> io::Result<String> {
     Ok(String::from_utf16_lossy(&name[..end]))
 }
 
-fn brightness(scheme: &GUID, on_ac: bool) -> io::Result<u32> {
+fn read_value(scheme: &GUID, group: &GUID, setting: &GUID, on_ac: bool) -> io::Result<u32> {
     let read = if on_ac {
         PowerReadACValueIndex
     } else {
         PowerReadDCValueIndex
     };
     let mut value = 0;
-    check(unsafe { read(null_mut(), scheme, &VIDEO_GROUP, &BRIGHTNESS, &mut value) })?;
+    check(unsafe { read(null_mut(), scheme, group, setting, &mut value) })?;
     Ok(value)
+}
+
+fn profile(scheme: &GUID) -> io::Result<PowerProfile> {
+    let read = |setting, on_ac| read_value(scheme, &CPU_GROUP, setting, on_ac);
+    PowerProfile::from_values([
+        read(&CPU_MAX, true)?,
+        read(&CPU_MAX, false)?,
+        read(&CPU_EPP, true)?,
+        read(&CPU_EPP, false)?,
+    ])
+    .ok_or_else(|| io::Error::other("The power scheme uses values outside the editor's range"))
+}
+
+pub fn state() -> (Option<String>, Option<PowerProfile>, bool) {
+    let Ok(scheme) = active() else {
+        return (None, None, false);
+    };
+    (
+        scheme_name(&scheme).ok(),
+        profile(&scheme).ok(),
+        is_managed(scheme),
+    )
 }
 
 fn write_brightness(scheme: &GUID, on_ac: bool, value: u32) -> io::Result<()> {
@@ -103,7 +124,7 @@ pub fn save_brightness(percent: u8) -> io::Result<()> {
     };
     let scheme = active()?;
     let value = u32::from(percent);
-    let previous = brightness(&scheme, on_ac)?;
+    let previous = read_value(&scheme, &VIDEO_GROUP, &BRIGHTNESS, on_ac)?;
     if previous != value {
         write_brightness(&scheme, on_ac, value)?;
         // The plan must be reactivated after changing one of its settings.
@@ -131,7 +152,7 @@ fn delete(guid: &GUID) -> io::Result<()> {
     }
 }
 
-pub fn apply(profile: PowerProfile) -> io::Result<()> {
+pub fn apply(request: PowerProfile) -> io::Result<()> {
     let old = active()?;
     let previously_managed = is_managed(old);
     if !previously_managed {
@@ -165,20 +186,31 @@ pub fn apply(profile: PowerProfile) -> io::Result<()> {
             )
         })?;
         for (setting, ac, dc) in [
-            (CPU_MAX, profile.ac_cpu_max, profile.dc_cpu_max),
-            (CPU_EPP, profile.ac_epp, profile.dc_epp),
+            (CPU_MAX, request.ac_cpu_max, request.dc_cpu_max),
+            (CPU_EPP, request.ac_epp, request.dc_epp),
         ] {
             check(unsafe { PowerWriteACValueIndex(null_mut(), &new, &CPU_GROUP, &setting, ac) })?;
             check(unsafe { PowerWriteDCValueIndex(null_mut(), &new, &CPU_GROUP, &setting, dc) })?;
         }
         if previously_managed {
             for on_ac in [true, false] {
-                if let Ok(value) = brightness(&old, on_ac) {
+                if let Ok(value) = read_value(&old, &VIDEO_GROUP, &BRIGHTNESS, on_ac) {
                     write_brightness(&new, on_ac, value)?;
                 }
             }
         }
-        check(unsafe { PowerSetActiveScheme(null_mut(), &new) })
+        if profile(&new)? != request {
+            return Err(io::Error::other(
+                "Windows did not retain the requested power settings",
+            ));
+        }
+        check(unsafe { PowerSetActiveScheme(null_mut(), &new) })?;
+        if bytes(active()?) != bytes(new) {
+            return Err(io::Error::other(
+                "Windows did not activate the OpenGCC plan",
+            ));
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = delete(&new);

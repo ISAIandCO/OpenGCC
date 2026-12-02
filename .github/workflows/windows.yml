@@ -52,6 +52,13 @@ jobs:
           $installer = '.\dist\verify\scripts\Install-OpenGCC.ps1'
           $app = & $installer
           try {
+            $service = Get-CimInstance Win32_Service -Filter "Name='OpenGCCHardware'"
+            if (!$service -or $service.State -ne 'Running' -or $service.StartMode -ne 'Auto' -or $service.StartName -ne 'LocalSystem') {
+              throw 'The automatic machine service is not running with the expected account.'
+            }
+            if ($service.PathName -notlike ('"' + $env:ProgramFiles + '\OpenGCC Hardware Service\OpenGCC.Hardware.exe" --hardware-service')) {
+              throw 'Service executable is outside its protected installation path.'
+            }
             $smoke = Start-Process -FilePath $app -WorkingDirectory $env:RUNNER_TEMP -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru
             if (!$smoke.WaitForExit(30000)) {
               Stop-Process -Id $smoke.Id -Force
@@ -62,6 +69,11 @@ jobs:
             if ($app -ne $updated -or !(Test-Path -LiteralPath $app -PathType Leaf)) { throw 'Upgrade did not preserve the program path.' }
           } finally {
             & $installer -Uninstall
+            $msi = (Resolve-Path dist/verify/OpenGCC.Hardware.msi).Path
+            $removed = Start-Process msiexec.exe -ArgumentList ('/x "' + $msi + '" /qn /norestart') -Wait -PassThru
+            if ($removed.ExitCode -ne 0 -or (Get-Service OpenGCCHardware -ErrorAction SilentlyContinue)) {
+              throw 'Machine service removal failed.'
+            }
           }
           if (Test-Path -LiteralPath $app) { throw 'Installed program still exists after uninstall.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

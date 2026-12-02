@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Devices::Display::*;
@@ -195,6 +195,19 @@ pub struct Display {
 }
 
 impl Display {
+    pub fn observed(&self, selected: Option<u32>) -> Option<u32> {
+        let temperature = selected?;
+        if temperature == 0 {
+            return Some(0);
+        }
+        let saved = self.saved.as_ref()?;
+        let panel = internal_panel().ok()?;
+        if panel.path != saved.path || Dc::open(&panel).ok()?.read().ok()? != saved.applied {
+            return None;
+        }
+        Some(temperature)
+    }
+
     pub fn apply(&mut self, temperature: u32) -> io::Result<bool> {
         let panel = internal_panel()?;
         let dc = Dc::open(&panel)?;
@@ -216,7 +229,10 @@ impl Display {
         let oem = if TEMPERATURES[..4].contains(&temperature) {
             path.filter(|p| p.is_file())
                 .map(|p| {
-                    let profile = std::fs::read(p)?;
+                    let mut profile = Vec::new();
+                    std::fs::File::open(p)?
+                        .take(5_000_001)
+                        .read_to_end(&mut profile)?;
                     read_vcgt(&profile)
                         .ok_or_else(|| io::Error::other("Invalid OEM ICC video card table"))
                 })
@@ -248,11 +264,14 @@ impl Display {
     pub fn restore(&mut self) -> io::Result<()> {
         if let Some(saved) = &self.saved {
             let panel = internal_panel()?;
-            if saved.path == panel.path {
-                let dc = Dc::open(&panel)?;
-                if dc.read()? == saved.applied {
-                    dc.write(&saved.original)?;
-                }
+            if saved.path != panel.path {
+                return Err(io::Error::other(
+                    "The calibrated panel is not the active panel",
+                ));
+            }
+            let dc = Dc::open(&panel)?;
+            if dc.read()? == saved.applied {
+                dc.write(&saved.original)?;
             }
         }
         self.saved = None;
@@ -273,5 +292,46 @@ impl Display {
                 let _ = dc.write(&saved.original);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an active internal Windows SDR display"]
+    fn physical_sdr_readback() {
+        let panel = internal_panel().expect("active internal SDR panel");
+        let ramp = Dc::open(&panel).unwrap().read().unwrap();
+        assert!(ramp.iter().all(|channel| channel[255] > channel[0]));
+        println!(
+            "{}: {} SDR samples/channel, endpoints {:?}",
+            panel.id,
+            ramp[0].len(),
+            ramp.map(|channel| (channel[0], channel[255]))
+        );
+    }
+
+    #[test]
+    #[ignore = "temporarily changes the active internal SDR white point and restores its original LUT"]
+    fn physical_white_point_round_trip() {
+        let panel = internal_panel().expect("active internal SDR panel");
+        let dc = Dc::open(&panel).unwrap();
+        let before = dc.read().unwrap();
+        let mut display = Display::default();
+        let apply = display.apply(5800);
+        let actual = dc.read();
+        let observed = display.observed(Some(5800));
+        let restore = display.restore();
+        let after = dc.read().unwrap();
+        assert!(after == before, "the original SDR table was not restored");
+        restore.unwrap();
+        apply.unwrap();
+        assert!(
+            actual.unwrap() != before,
+            "the test white point made no change"
+        );
+        assert_eq!(observed, Some(5800));
     }
 }

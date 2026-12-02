@@ -7,7 +7,7 @@ namespace OpenGCC;
 
 internal sealed class Backend
 {
-    private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> pending = new();
+    private readonly ConcurrentDictionary<long, (Process Child, TaskCompletionSource<JsonElement> Answer)> pending = new();
     private readonly SemaphoreSlim writer = new(1);
     private Process? process;
     private long nextId;
@@ -41,12 +41,12 @@ internal sealed class Backend
                 using var document = JsonDocument.Parse(line);
                 var payload = document.RootElement;
                 if (payload.Property("id") is { ValueKind: JsonValueKind.Number } id &&
-                    pending.TryRemove(id.GetInt64(), out var answer))
+                    pending.TryRemove(id.GetInt64(), out var request))
                 {
                     if (payload.Text("error") is { } error)
-                        answer.TrySetException(new InvalidOperationException(error));
+                        request.Answer.TrySetException(new InvalidOperationException(error));
                     else
-                        answer.TrySetResult(payload.Property("data").CloneSafe());
+                        request.Answer.TrySetResult(payload.Property("data").CloneSafe());
                 }
                 else if (payload.Text("event") is { } kind)
                 {
@@ -60,10 +60,15 @@ internal sealed class Backend
         }
         finally
         {
+            bool active = Interlocked.CompareExchange(ref process, null, child) == child;
             foreach (var item in pending)
-                if (pending.TryRemove(item.Key, out var answer))
-                    answer.TrySetException(new InvalidOperationException("Hardware backend stopped."));
-            Notification?.Invoke("exit", default);
+                if (item.Value.Child == child && pending.TryRemove(item.Key, out var request))
+                    request.Answer.TrySetException(new InvalidOperationException("Hardware backend stopped."));
+            if (active)
+            {
+                Close(child);
+                Notification?.Invoke("exit", default);
+            }
         }
     }
 
@@ -72,7 +77,7 @@ internal sealed class Backend
         var child = process ?? throw new InvalidOperationException("Hardware backend is unavailable.");
         long id = Interlocked.Increment(ref nextId);
         var answer = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        pending[id] = answer;
+        pending[id] = (child, answer);
         try
         {
             await writer.WaitAsync().ConfigureAwait(false);
@@ -103,10 +108,18 @@ internal sealed class Backend
         }
         finally
         {
-            process = null;
-            child.StandardInput.Close();
-            child.Dispose();
+            if (Interlocked.CompareExchange(ref process, null, child) == child)
+            {
+                Close(child);
+            }
         }
+    }
+
+    private static void Close(Process child)
+    {
+        try { child.StandardInput.Close(); }
+        catch (IOException) { }
+        finally { child.Dispose(); }
     }
 }
 

@@ -73,9 +73,9 @@ internal sealed class HotkeyOsd : IDisposable
         }
 
         text.Text = message;
-        var scale = Math.Max(96u, GetDpiForWindow(handle)) / 96.0;
+        var scale = Math.Max(96u, App.GetDpiForWindow(handle)) / 96.0;
         Place(display, scale);
-        var placedScale = Math.Max(96u, GetDpiForWindow(handle)) / 96.0;
+        var placedScale = Math.Max(96u, App.GetDpiForWindow(handle)) / 96.0;
         if (placedScale != scale) Place(display, placedScale);
         window.AppWindow.Show(false);
         hide.Stop();
@@ -100,7 +100,6 @@ internal sealed class HotkeyOsd : IDisposable
     }
 
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint window);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern nint GetWindowLongPtr(nint window, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern nint SetWindowLongPtr(nint window, int index, nint value);
 }

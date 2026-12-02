@@ -16,7 +16,6 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.251105000" />
-    <EmbeddedResource Include="../scripts/Import-GccComponents.ps1" LogicalName="OpenGCC.Import-GccComponents.ps1" />
     <Content Include="Assets\OpenGCC.ico;Assets\OpenGCC.png"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

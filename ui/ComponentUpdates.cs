@@ -122,13 +122,15 @@ internal sealed partial class MainWindow
         {
             var result = gigabyteUpdates;
             status.Text = installingGigabyte is { } installing ?
-                T($"Downloading and verifying {installing.Name}", $"Загрузка и проверка {installing.Name}") +
+                (installPercent == 100 ? T($"Verifying or running setup for {installing.Name}", $"Проверка или установка {installing.Name}") :
+                T($"Downloading {installing.Name}", $"Загрузка {installing.Name}")) +
                     (installPercent is int percent ? $" · {percent}%" : "…") :
                 checkingGigabyte ? T("Checking the GIGABYTE catalog…", "Проверяю каталог GIGABYTE…") :
                 gigabyteStatus ?? (result switch
                 {
                     null => T("Check the current versions of drivers, utilities and libraries.", "Проверьте актуальные версии драйверов, утилит и библиотек."),
-                    { Packages.Length: 0 } => T("The catalog returned no matching packages.", "В каталоге не удалось получить подходящие пакеты."),
+                    { Packages.Length: 0, Unavailable: > 0 } => T("Could not read the GIGABYTE catalog. Try again when connected.", "Не удалось прочитать каталог GIGABYTE. Проверьте подключение и повторите попытку."),
+                    { Packages.Length: 0 } => T("The catalog returned no matching packages.", "В каталоге не найдены подходящие пакеты."),
                     { Unavailable: > 0 } => T("Some GIGABYTE packages could not be checked.", "Часть пакетов GIGABYTE не удалось проверить."),
                     _ => T("Current versions from GIGABYTE", "Актуальные версии из каталога GIGABYTE")
                 });
@@ -203,12 +205,16 @@ internal sealed partial class MainWindow
                 UpdateControls();
             });
             await GigabyteInstaller.InstallAsync(setup, progress: progress);
-            gigabyteStatus = T($"Setup launched for {package.Name}. Recheck after it finishes.",
-                $"Установщик {package.Name} запущен. После завершения проверьте каталог снова.");
+            gigabyteUpdates = await GigabyteCatalog.CheckAsync();
+            var installed = gigabyteUpdates.Packages.FirstOrDefault(candidate => candidate.Download == package.Download)?.Installed;
+            gigabyteStatus = Version.TryParse(installed, out var current) && current >= Version.Parse(package.Available)
+                ? T($"{package.Name} {installed} is installed.", $"Установлен {package.Name} {installed}.")
+                : T($"Setup for {package.Name} exited. Windows has not confirmed the new version.",
+                    $"Установщик {package.Name} завершился. Windows пока не подтвердила новую версию.");
         }
         catch (Exception)
         {
-            gigabyteStatus = T($"Could not start setup for {package.Name}.", $"Не удалось запустить установщик {package.Name}.");
+            gigabyteStatus = T($"Could not complete setup for {package.Name}.", $"Не удалось завершить установку {package.Name}.");
             throw;
         }
         finally
@@ -254,7 +260,7 @@ internal sealed partial class MainWindow
         return (titles.Order(StringComparer.CurrentCultureIgnoreCase).ToArray(), resultCode == 3);
     }
 
-    private static string? ReadAorusBios()
+    internal static string? ReadAorusBios()
     {
         using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
         var manufacturer = (key?.GetValue("SystemManufacturer") as string)?.Trim();

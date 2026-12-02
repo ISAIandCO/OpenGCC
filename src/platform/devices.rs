@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::fs::OpenOptions;
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::time::{Duration, Instant};
 use std::{io, ptr::null};
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -167,10 +168,22 @@ fn set_radio(kind: RadioKind, enable: bool) -> Result<()> {
     for radio in Radio::GetRadiosAsync()?.join()? {
         if radio.Kind()? == kind {
             found = true;
-            if radio.State()? != target
-                && radio.SetStateAsync(target)?.join()? != RadioAccessStatus::Allowed
-            {
-                return Err(io::Error::other("Windows refused the requested radio state").into());
+            if radio.State()? != target {
+                if radio.SetStateAsync(target)?.join()? != RadioAccessStatus::Allowed {
+                    return Err(
+                        io::Error::other("Windows refused the requested radio state").into(),
+                    );
+                }
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while radio.State()? != target {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other(
+                            "The radio did not confirm the requested state",
+                        )
+                        .into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }
@@ -224,6 +237,21 @@ pub fn controls(action: DeviceAction) -> Result<Devices> {
         devices.wifi = wifi;
         devices.bluetooth = bluetooth;
     }
+    match action {
+        DeviceAction::Volume(value) if devices.volume != Some(value) => {
+            return Err(io::Error::other(
+                "The audio endpoint did not confirm the requested volume",
+            )
+            .into());
+        }
+        DeviceAction::Mute(value) if devices.muted != Some(value) => {
+            return Err(io::Error::other(
+                "The audio endpoint did not confirm the requested mute state",
+            )
+            .into());
+        }
+        _ => {}
+    }
     Ok(devices)
 }
 
@@ -265,7 +293,7 @@ struct ReliabilityCounter {
     device_id: Option<String>,
     temperature: Option<u8>,
     wear: Option<u8>,
-    power_on_hours: Option<u16>,
+    power_on_hours: Option<u32>,
 }
 
 #[repr(C)]
@@ -408,6 +436,38 @@ pub fn disks() -> Result<Vec<Disk>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "changes the default audio volume by one percentage point and restores it"]
+    fn physical_audio_volume_round_trip() {
+        let _runtime = WinRt::initialize().unwrap();
+        let endpoint = audio().unwrap();
+        let original = unsafe { endpoint.GetMasterVolumeLevelScalar().unwrap() };
+        let percent = (original * 100.0).round() as u8;
+        let requested = if percent == 0 { 1 } else { percent - 1 };
+        let changed = controls(DeviceAction::Volume(requested));
+        unsafe {
+            endpoint
+                .SetMasterVolumeLevelScalar(original, null())
+                .unwrap()
+        };
+        let restored = unsafe { endpoint.GetMasterVolumeLevelScalar().unwrap() };
+        assert!((original - restored).abs() < 0.0001);
+        assert_eq!(changed.unwrap().volume, Some(requested));
+        println!(
+            "Audio read-back: {percent}% -> {requested}% -> {}%",
+            (restored * 100.0).round()
+        );
+    }
+
+    #[test]
+    fn storage_fallback_preserves_32_bit_power_on_hours() {
+        let counter: ReliabilityCounter = serde_json::from_value(serde_json::json!({
+            "DeviceId": "1", "PowerOnHours": 70000
+        }))
+        .unwrap();
+        assert_eq!(counter.power_on_hours, Some(70_000));
+    }
 
     #[test]
     fn nvme_health_checks_descriptor_and_converts_vendor_counters() {

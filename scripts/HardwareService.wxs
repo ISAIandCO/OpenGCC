@@ -1,0 +1,43 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="OpenGCC Hardware Service" Manufacturer="OpenGCC" Version="$(var.ProductVersion)"
+           UpgradeCode="B8C6F756-6BA1-4B02-9CEF-17228D32921A" InstallerVersion="500" Scope="perMachine">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer OpenGCC Hardware Service is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="System64Folder" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="ServiceFolder" Name="OpenGCC Hardware Service">
+        <Component Id="HardwareService" Guid="66D31BD3-8F8C-46CA-91C9-2C9B930B4F61">
+          <File Id="HardwareExecutable" Name="OpenGCC.Hardware.exe" Source="$(var.BackendPath)" KeyPath="yes" />
+          <File Id="FirmwareSchema" Source="$(sys.SOURCEFILEDIR)OpenGCC-SE4.mof" />
+          <File Id="RemoveFirmwareSchema" Source="$(sys.SOURCEFILEDIR)Remove-OpenGCC-SE4.mof" />
+          <ServiceInstall Name="OpenGCCHardware" DisplayName="OpenGCC Hardware Service" Type="ownProcess"
+                          Start="auto" ErrorControl="normal" Arguments="--hardware-service"
+                          Description="Provides validated AORUS firmware operations to the signed-in user of the sole active desktop.">
+            <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart"
+                                ThirdFailureActionType="none" RestartServiceDelayInSeconds="5"
+                                ResetPeriodInDays="1" />
+          </ServiceInstall>
+          <ServiceControl Name="OpenGCCHardware" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <CustomAction Id="RegisterSchema" Directory="System64Folder" ExeCommand="&quot;[System64Folder]wbem\mofcomp.exe&quot; &quot;[#FirmwareSchema]&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveSchema" Directory="System64Folder" ExeCommand="&quot;[System64Folder]wbem\mofcomp.exe&quot; &quot;[#RemoveFirmwareSchema]&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="UndoRegisterSchema" Directory="System64Folder" ExeCommand="&quot;[System64Folder]wbem\mofcomp.exe&quot; &quot;[#RemoveFirmwareSchema]&quot;"
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="UndoRemoveSchema" Directory="System64Folder" ExeCommand="&quot;[System64Folder]wbem\mofcomp.exe&quot; &quot;[#FirmwareSchema]&quot;"
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="UndoRegisterSchema" After="InstallFiles" Condition="NOT Installed" />
+      <Custom Action="RegisterSchema" After="UndoRegisterSchema" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="UndoRemoveSchema" Before="RemoveSchema" Condition="REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RemoveSchema" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+    <Feature Id="Hardware" Title="Hardware service">
+      <ComponentRef Id="HardwareService" />
+    </Feature>
+  </Package>
+</Wix>

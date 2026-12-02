@@ -35,8 +35,7 @@ internal sealed partial class MainWindow
         {
             int index = picker.SelectedIndex;
             return index < 0 ? Task.CompletedTask : ApplyScenarioAsync(index, lastRun);
-        }, () => ready && machine.Flag("target") == true && picker.SelectedIndex >= 0 &&
-            system.Text("conflict") is null &&
+        }, () => CanWrite && picker.SelectedIndex >= 0 &&
             (!Scenarios[picker.SelectedIndex].RequiresAc || system.Number("source") == 1), true));
         card.Children.Add(lastRun);
         picker.SelectionChanged += (_, _) => UpdateControls();
@@ -74,6 +73,8 @@ internal sealed partial class MainWindow
         bool onAc = system.Number("source") == 1;
         if (system.Text("conflict") is { } conflict)
             throw new InvalidOperationException(T($"Hardware is controlled by {conflict}.", $"Оборудованием управляет {conflict}."));
+        if (!CanWrite)
+            throw new InvalidOperationException(AccessStatus());
         if (scenario.RequiresAc && !onAc)
             throw new InvalidOperationException(T("This scenario requires AC power.", "Для этого сценария нужно питание от сети."));
 
@@ -113,7 +114,7 @@ internal sealed partial class MainWindow
         try { telemetry = await backend.CallAsync("sample"); }
         catch (Exception error) { incomplete.Add($"{T("Read-back", "Чтение параметров")} · {error.Message}"); }
         scenarioRevision++;
-        SaveSetting("LastScenario", index);
+        if (incomplete.Count == 0) SaveSetting("LastScenario", index);
         result.Text = incomplete.Count == 0
             ? T($"{ScenarioName(scenario)} applied.", $"Сценарий «{ScenarioName(scenario)}» применён.")
             : T($"{ScenarioName(scenario)} · check the following settings.", $"Сценарий «{ScenarioName(scenario)}» · проверьте настройки ниже.") +

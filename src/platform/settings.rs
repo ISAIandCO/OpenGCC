@@ -8,7 +8,6 @@ use super::{check, wide};
 const KEY: &str = "Software\\OpenGCC";
 static SESSION_ONLY: AtomicBool = AtomicBool::new(false);
 static HARDWARE_CONTROL: AtomicBool = AtomicBool::new(false);
-static FAN_RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn use_hardware_session() {
     SESSION_ONLY.store(true, Ordering::Relaxed);
@@ -21,7 +20,6 @@ pub fn hardware_session() -> bool {
 fn session_flag(name: &str) -> Option<&'static AtomicBool> {
     match name {
         "HardwareControl" => Some(&HARDWARE_CONTROL),
-        "FanRestorePending" => Some(&FAN_RESTORE_PENDING),
         _ => None,
     }
 }
@@ -73,14 +71,14 @@ fn write(key: &str, name: &str, kind: u32, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn read_num(name: &str) -> Option<u32> {
-    if hardware_session() {
+    if hardware_session() && name != "FanRestorePending" {
         return session_flag(name).map(|value| u32::from(value.load(Ordering::Relaxed)));
     }
     read(KEY, name, RRF_RT_REG_DWORD).map(u32::from_le_bytes)
 }
 
 pub fn write_num(name: &str, value: u32) -> io::Result<()> {
-    if hardware_session() {
+    if hardware_session() && name != "FanRestorePending" {
         if let Some(flag) = session_flag(name) {
             flag.store(value != 0, Ordering::Relaxed);
         }

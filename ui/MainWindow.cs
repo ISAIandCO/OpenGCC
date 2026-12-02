@@ -29,12 +29,15 @@ internal sealed partial class MainWindow : Window
     private readonly TextBlock summary = new() { TextWrapping = TextWrapping.Wrap };
     private readonly InfoBar status = new() { IsClosable = true };
     private readonly DispatcherQueueTimer timer;
+    private readonly DispatcherQueueTimer retry;
     private List<(Control Control, Func<bool> Available)> availability = [];
     private TrayIcon? tray;
     private HotkeyOsd? osd;
     private Page page;
     private JsonElement machine, system, telemetry, devices, lighting, disks, curve;
-    private bool russian, visible, ready, exiting, busy, sampling;
+    private bool russian, visible, ready, exiting, busy, connecting;
+    private Task? pendingSample;
+    private int retrySeconds = 1;
     private int refreshGeneration;
     private Action updatePage = () => { };
 
@@ -45,7 +48,10 @@ internal sealed partial class MainWindow : Window
         Title = "OpenGCC";
         AppWindow.SetIcon(IconPath);
         SystemBackdrop = new MicaBackdrop();
-        AppWindow.Resize(new SizeInt32(1120, 800));
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        var scale = Math.Max(96u, App.GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this))) / 96d;
+        AppWindow.Resize(new SizeInt32(Math.Min(area.Width, (int)Math.Round(1120 * scale)),
+            Math.Min(area.Height, (int)Math.Round(800 * scale))));
         AppWindow.Closing += (sender, args) =>
         {
             if (exiting) return;
@@ -112,6 +118,13 @@ internal sealed partial class MainWindow : Window
         timer = DispatcherQueue.CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(2);
         timer.Tick += async (_, _) => await SampleAsync();
+        retry = DispatcherQueue.CreateTimer();
+        retry.IsRepeating = false;
+        retry.Tick += async (_, _) =>
+        {
+            try { await ConnectAsync(); }
+            catch (Exception error) { Report(error.Message, true); }
+        };
         backend.Notification += (kind, data) => DispatcherQueue.TryEnqueue(() => OnBackend(kind, data));
         BuildNavigation();
         Render();
@@ -194,14 +207,42 @@ internal sealed partial class MainWindow : Window
                 Report(T("Windows could not add the tray icon.", "Windows не смогла добавить значок в область уведомлений."), true);
             }
         }
-        backend.Start(smoke);
-        var state = await backend.CallAsync("state");
-        var current = state.Property("machine");
-        if (current.ValueKind == JsonValueKind.Object) machine = current;
-        system = state.Property("system");
-        ready = true;
-        Render();
-        if (!smoke && visible) await RefreshAsync();
+        await ConnectAsync();
+    }
+
+    private async Task ConnectAsync()
+    {
+        if (connecting || ready || exiting) return;
+        connecting = true;
+        try
+        {
+            backend.Start(smoke);
+            var state = await backend.CallAsync("state");
+            if (exiting) return;
+            var current = state.Property("machine");
+            if (current.ValueKind == JsonValueKind.Object) machine = current;
+            system = state.Property("system");
+            ready = true;
+            Render();
+            if (!smoke && Foreground) await RefreshAsync();
+            retrySeconds = 1;
+        }
+        catch (Exception error) when (!smoke && !exiting)
+        {
+            ready = false;
+            Report(error.Message, true);
+            try { await backend.StopAsync(); } catch (Exception stopError) { Report(stopError.Message, true); }
+            ScheduleReconnect();
+        }
+        finally { connecting = false; }
+    }
+
+    private void ScheduleReconnect()
+    {
+        if (exiting || retry.IsRunning) return;
+        retry.Interval = TimeSpan.FromSeconds(retrySeconds);
+        retrySeconds = Math.Min(60, retrySeconds * 2);
+        retry.Start();
     }
 
     public async Task RunSmokeTestAsync()
@@ -252,8 +293,28 @@ internal sealed partial class MainWindow : Window
         if (navigation.IsLoaded) SelectCurrentPage();
         if (!ReferenceEquals(body, initial) || charge.SelectedIndex != 0 || boost.SelectedIndex != 1 || temperature.SelectedIndex != 4)
             throw new InvalidOperationException("Navigation replaced the existing page and lost its draft.");
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        if (AppWindow.Size.Width > area.Width || AppWindow.Size.Height > area.Height)
+            throw new InvalidOperationException("The startup window exceeds the monitor's working area.");
+        russian = !russian;
+        pages.Clear();
+        BuildNavigation();
+        foreach (Page item in Enum.GetValues<Page>().Where(CanShowPage))
+        {
+            page = item;
+            Render();
+            if (title.Text != PageTitle(item) || body.Children.Count == 0)
+                throw new InvalidOperationException($"Could not render the localized {item} page.");
+        }
         system = savedSystem;
         telemetry = savedTelemetry;
+        int generation = refreshGeneration;
+        await backend.CallAsync("quit");
+        using var recovery = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (generation == refreshGeneration || !ready)
+            await Task.Delay(50, recovery.Token);
+        if ((await backend.CallAsync("state")).Property("system").ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("The read-only backend did not reconnect.");
     }
 
     public void ShowWindow()
@@ -279,6 +340,7 @@ internal sealed partial class MainWindow : Window
         if (exiting) return;
         exiting = true;
         timer.Stop();
+        retry.Stop();
         try
         {
             await backend.StopAsync();
@@ -316,20 +378,29 @@ internal sealed partial class MainWindow : Window
         else timer.Stop();
     }
 
-    private async Task SampleAsync()
+    private Task SampleAsync()
     {
-        if (busy || sampling || !Foreground || exiting) return;
-        sampling = true;
+        if (!ready || busy || !Foreground || !CoolingSensors || exiting) return Task.CompletedTask;
+        if (pendingSample is { IsCompleted: false }) return pendingSample;
+        return pendingSample = ReadSampleAsync(refreshGeneration);
+    }
+
+    private async Task ReadSampleAsync(int generation)
+    {
         try
         {
-            telemetry = await backend.CallAsync("sample");
+            var data = await backend.CallAsync("sample");
+            if (generation != refreshGeneration || exiting) return;
+            telemetry = data;
             UpdateControls();
         }
         catch (Exception error)
         {
+            if (generation != refreshGeneration || exiting) return;
+            telemetry = default;
+            UpdateControls();
             if (machine.Flag("connected") == true) Report(error.Message, true);
         }
-        finally { sampling = false; }
     }
 
     private async Task RefreshAsync()
@@ -346,11 +417,15 @@ internal sealed partial class MainWindow : Window
             switch (requested)
             {
                 case Page.General:
-                    devices = await backend.CallAsync("devices");
+                    var deviceState = await backend.CallAsync("devices");
+                    if (generation != refreshGeneration) return;
+                    devices = deviceState;
                     if (machine.Flag("connected") == true) await SampleAsync();
                     break;
                 case Page.Cooling:
-                    curve = await backend.CallAsync("curveState");
+                    var curveState = await backend.CallAsync("curveState");
+                    if (generation != refreshGeneration) return;
+                    curve = curveState;
                     await SampleAsync();
                     break;
                 case Page.Monitoring:
@@ -360,7 +435,9 @@ internal sealed partial class MainWindow : Window
                     await DetectLightingAsync();
                     break;
                 case Page.Storage:
-                    disks = await backend.CallAsync("disks");
+                    var diskState = await backend.CallAsync("disks");
+                    if (generation != refreshGeneration) return;
+                    disks = diskState;
                     break;
             }
             UpdateControls();
@@ -378,8 +455,8 @@ internal sealed partial class MainWindow : Window
         {
             case "machine":
                 machine = data;
+                if (machine.Flag("connected") != true) telemetry = curve = default;
                 UpdateControls();
-                ShowComponentSetupPrompt();
                 UpdateTimer();
                 if (!smoke && machine.Flag("target") == true) _ = DetectLightingAsync();
                 if (Foreground) _ = RefreshAsync();
@@ -407,6 +484,10 @@ internal sealed partial class MainWindow : Window
                     Osd(T("Keyboard lighting", "Подсветка клавиатуры"));
                     if (Foreground && page == Page.Lighting) _ = RefreshAsync();
                 }
+                else if (key == "Ai")
+                {
+                    Osd(T("Automatic GIGABYTE AI profiles are unavailable.", "Автоматические профили GIGABYTE AI недоступны."));
+                }
                 else if (key is "Wifi" or "BrightnessDown" or "BrightnessUp")
                 {
                     if (Foreground && page == Page.General) _ = RefreshAsync();
@@ -419,12 +500,14 @@ internal sealed partial class MainWindow : Window
                 Report(data.String() ?? T("Hardware error", "Аппаратная ошибка"), true);
                 break;
             case "exit":
+                refreshGeneration++;
                 ready = false;
-                machine = default;
-                telemetry = default;
-                Report(T("The hardware backend stopped.", "Аппаратный модуль завершил работу."), true);
+                machine = system = devices = telemetry = curve = disks = default;
+                SetLighting(default);
+                Report(T("The hardware backend stopped. Reconnecting…", "Аппаратный модуль завершил работу. Восстанавливаю подключение…"), true);
                 UpdateTimer();
                 UpdateControls();
+                ScheduleReconnect();
                 break;
         }
     }
@@ -462,7 +545,11 @@ internal sealed partial class MainWindow : Window
         refreshGeneration++;
         busy = true;
         UpdateControls();
-        try { await action(); }
+        try
+        {
+            if (pendingSample is { } sample) await sample;
+            await action();
+        }
         catch (Exception error) { Report(error.Message, true); }
         finally
         {
@@ -537,15 +624,16 @@ internal sealed partial class MainWindow : Window
         if (!ready) return T("Connecting to the hardware backend…", "Подключение к аппаратному модулю…");
         if (machine.Flag("target") != true) return T("AORUS 5 SE4 was not detected.", "AORUS 5 SE4 не обнаружен.");
         if (system.Text("conflict") is { } process) return T($"Hardware control is in use by {process}.", $"Оборудованием управляет {process}.");
-        if (NeedsElevation) return T("Windows requires administrator approval for firmware access in this session.",
-            "Для доступа к прошивке в этом сеансе нужно подтверждение администратора.");
+        if (machine.Text("reason") is { } serviceError && serviceError.StartsWith("OpenGCC hardware service:", StringComparison.Ordinal))
+            return T($"Hardware service unavailable. {serviceError[(serviceError.IndexOf(':') + 1)..].Trim()}",
+                $"Служба оборудования недоступна. {serviceError[(serviceError.IndexOf(':') + 1)..].Trim()}");
+        if (machine.Text("reason")?.Contains("80041010", StringComparison.OrdinalIgnoreCase) == true)
+            return T("The OpenGCC firmware schema is missing. Install or repair the hardware service.",
+                "Отсутствует схема прошивки OpenGCC. Установите или восстановите службу оборудования.");
         if (machine.Flag("writable") != true) return machine.Text("reason") ??
             T("AORUS firmware write access is unavailable.", "Запись в прошивку AORUS недоступна.");
         return system.Flag("access") == true ? T("AORUS hardware control enabled", "Управление оборудованием AORUS включено") :
             T("Enable hardware control in Settings.", "Включите управление оборудованием в настройках.");
     }
 
-    private bool NeedsElevation => machine.Text("reason")?.Contains("80041003", StringComparison.OrdinalIgnoreCase) == true &&
-        !new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent())
-            .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
 }

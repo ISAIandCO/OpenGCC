@@ -1,6 +1,5 @@
 use super::{
-    INSTANCE_MUTEX, WM_ACPI_KEY, WM_WORK, devices::DeviceAction, display, firmware, hotkeys, power,
-    settings,
+    WM_ACPI_KEY, WM_WORK, devices::DeviceAction, display, firmware, hotkeys, power, settings,
 };
 use crate::model::{Curve, Hotkey, PowerProfile, curve_len, move_curve_point, safe_curve};
 use firmware::{Command, Mode, Reply};
@@ -18,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 const REQUEST: u32 = WM_APP + 5;
+const SERVICE_TIMER: usize = 90;
 
 fn send(value: Value) {
     let mut output = io::stdout().lock();
@@ -48,7 +48,6 @@ struct Bridge {
     replies: Receiver<Reply>,
     pending: VecDeque<Option<u64>>,
     display: display::Display,
-    event_stop: Option<futures::channel::oneshot::Sender<()>>,
     events: Vec<HPOWERNOTIFY>,
     keys: [Option<Instant>; 8],
     device_keys: hotkeys::DeviceKeys,
@@ -77,18 +76,17 @@ impl Bridge {
 
     fn system_state(&self) -> Value {
         let (source, battery) = power::supply().unwrap_or((255, None));
-        let profile = settings::read_num("Profile").unwrap_or(0).min(3) as usize;
-        let values = PowerProfile::PRESETS
-            .get(profile)
-            .copied()
-            .or_else(|| {
-                PowerProfile::from_values(settings::read_bytes::<4>("CustomPower")?.map(u32::from))
-            })
-            .unwrap_or(PowerProfile::PRESETS[0]);
-        json!({"source": source, "battery": battery, "plan": power::active_name().ok(),
-            "profile": profile, "profile_values": values.values(),
+        let (plan, values, managed) = power::state();
+        let profile = values.map(|current| {
+            PowerProfile::PRESETS
+                .iter()
+                .position(|&preset| preset == current)
+                .unwrap_or(3)
+        });
+        json!({"source": source, "battery": battery, "plan": plan, "managed_plan": managed,
+            "profile": profile, "profile_values": values.map(PowerProfile::values),
             "access": self.access,
-            "temperature": self.display_temperature,
+            "temperature": self.display.observed(self.display_temperature),
             "conflict": self.target.then(|| firmware::conflict().ok().flatten()).flatten()})
     }
 
@@ -176,14 +174,6 @@ impl Bridge {
                 let values: [u32; 4] = serde_json::from_value(value.clone())?;
                 let profile = PowerProfile::from_values(values).ok_or_else(invalid)?;
                 power::apply(profile)?;
-                let preset = PowerProfile::PRESETS
-                    .iter()
-                    .position(|item| *item == profile)
-                    .unwrap_or(3);
-                if preset == 3 {
-                    settings::write_bytes("CustomPower", &values.map(|n| n as u8))?;
-                }
-                settings::write_num("Profile", preset as u32)?;
                 success(id, self.system_state());
                 return Ok(());
             }
@@ -211,11 +201,6 @@ impl Bridge {
         }
         let command = match op {
             "probe" => Command::Probe,
-            "helperConnect" => {
-                let (pid, nonce) = serde_json::from_value(value.clone())?;
-                self.recovered = false;
-                Command::AttachHelper(pid, nonce)
-            }
             "hardwareAccess" => Command::HardwareAccess(boolean()?),
             "sample" => Command::Sample,
             "devices" => Command::System(DeviceAction::Read),
@@ -314,20 +299,21 @@ impl Bridge {
             let (event, data) = match reply {
                 Reply::Machine { label, target, connected, writable, access, reason } => {
                     self.target = target;
+                    if !self.smoke {
+                        unsafe {
+                            if target && reason.as_deref().is_some_and(|s| s.starts_with("OpenGCC hardware service:")) {
+                                SetTimer(self.window, SERVICE_TIMER, 8000, None);
+                            } else { KillTimer(self.window, SERVICE_TIMER); }
+                        }
+                    }
                     self.connected = connected;
                     self.writable = writable;
                     self.access = access;
                     if self.draft.is_none() && target {
                         self.draft = firmware::oem_cached_curve();
                     }
-                    if let Some(stop) = self.event_stop.take() {
-                        let _ = stop.send(());
-                    }
-                    if target && !self.smoke {
-                        if let Err(err) = hotkeys::register(self.window) {
-                            error(None, err);
-                        }
-                        self.event_stop = connected.then(|| hotkeys::subscribe(self.window));
+                    if target && !self.smoke && let Err(err) = hotkeys::register(self.window) {
+                        error(None, err);
                     }
                     if connected && !self.recovered {
                         self.recovered = true;
@@ -442,6 +428,21 @@ unsafe extern "system" fn window_proc(
                     bridge.key(key);
                 }
             }
+            super::WM_SERVICE_LOST if !bridge.smoke && !bridge.quitting => {
+                bridge.recovered = false;
+                bridge.command(None, Command::Probe);
+                return 0;
+            }
+            WM_TIMER if wparam == SERVICE_TIMER => {
+                if !bridge.quitting
+                    && bridge.pending.is_empty()
+                    && super::hardware_helper::available()
+                {
+                    bridge.recovered = false;
+                    bridge.command(None, Command::Probe);
+                }
+                return 0;
+            }
             WM_TIMER => {
                 if let Some(key) = bridge.device_keys.timeout(window, wparam) {
                     bridge.key(key);
@@ -487,18 +488,8 @@ unsafe extern "system" fn window_proc(
 
 pub fn run() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if let [argument, sid, nonce] = args.as_slice()
-        && argument == "--hardware-helper"
-    {
-        std::process::exit(super::hardware_helper::serve(sid, nonce).map_or(1, |()| 0));
-    }
-    if let [arg, pid] = args.as_slice()
-        && arg == "--watch-cooling"
-    {
-        if let Ok(pid) = pid.parse() {
-            firmware::watch_cooling(pid);
-        }
-        return;
+    if args == ["--hardware-service"] {
+        std::process::exit(super::hardware_helper::dispatch().map_or(1, |()| 0));
     }
     if !args.iter().any(|arg| arg == "--bridge") {
         return;
@@ -506,12 +497,20 @@ pub fn run() {
     let smoke = args.iter().any(|arg| arg == "--smoke-test");
     unsafe {
         // The smoke protocol accepts read-only commands and never takes cooling ownership.
-        let mutex_name = if smoke {
-            w!("Local\\OpenGCC.ReadOnlySmoke")
-        } else {
-            INSTANCE_MUTEX
+        let sid = match super::hardware_helper::current_sid() {
+            Ok(sid) => sid,
+            Err(err) => {
+                error(None, err);
+                std::process::exit(2);
+            }
         };
-        let mutex = CreateMutexW(null(), 0, mutex_name);
+        let suffix = if smoke {
+            "ReadOnlySmoke"
+        } else {
+            "ControlPanel"
+        };
+        let mutex_name = super::wide(&format!(r"Local\OpenGCC.{suffix}.{sid}"));
+        let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
         let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
         if mutex.is_null() || already_running {
             error(None, "Another OpenGCC hardware backend is running");
@@ -548,7 +547,7 @@ pub fn run() {
             std::process::exit(1);
         }
         let (sender, input) = mpsc::channel();
-        let (commands, replies) = firmware::launch(window);
+        let (commands, replies) = firmware::launch(window, smoke);
         let mut bridge = Bridge {
             window,
             input,
@@ -556,7 +555,6 @@ pub fn run() {
             replies,
             pending: VecDeque::from([None]),
             display: display::Display::default(),
-            event_stop: None,
             events: Vec::new(),
             keys: [None; 8],
             device_keys: hotkeys::DeviceKeys::default(),
@@ -588,6 +586,7 @@ pub fn run() {
             }
             if let Some(temperature) =
                 settings::read_num("Temperature").filter(|v| (5500..=7500).contains(v))
+                && firmware::conflict().is_ok_and(|owner| owner.is_none())
             {
                 bridge.display_temperature = match bridge.display.apply(temperature) {
                     Ok(_) => Some(temperature),
@@ -614,9 +613,6 @@ pub fn run() {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-        }
-        if let Some(stop) = bridge.event_stop.take() {
-            let _ = stop.send(());
         }
         for notification in bridge.events.drain(..) {
             UnregisterPowerSettingNotification(notification);

@@ -1,31 +1,25 @@
 use serde::Deserialize;
 use std::io;
-use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::ptr::null;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME,
-    GetLastError, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HWND, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetSystemTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
-};
+use windows_sys::Win32::System::Threading::GetSystemTimes;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use wmi::{IWbemClassWrapper, Variant, WMIConnection};
 
 use super::devices::{self, DeviceAction, Devices, Disk};
-use super::{INSTANCE_MUTEX, WM_WORK, lighting, power, settings};
+use super::{WM_WORK, lighting, power, settings};
 use crate::model::{
     Curve, FanPoint, MAX_DUTY, POINTS, can_activate_curve, curve_len, safe_curve, supported_model,
 };
 
-const GET: &str = "GB_WMIACPI_Get";
-const SET: &str = "GB_WMIACPI_Set";
+const GET: &str = "OpenGCC_SE4_Get";
+const SET: &str = "OpenGCC_SE4_Set";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -147,6 +141,9 @@ fn decode_boost(disabled_flag: u16) -> Result<bool> {
 }
 
 pub fn conflict() -> io::Result<Option<String>> {
+    if !settings::hardware_session() && super::hardware_helper::legacy_controller_active()? {
+        return Ok(Some("OpenGCC.Backend.exe".into()));
+    }
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -564,27 +561,40 @@ impl Firmware {
         }
         self.writer()?
             .needs(&["SetChargePolicy", "SetChargeStop"])?;
-        let old_policy = self.read("GetChargePolicy")?;
-        let old_limit = self.read("GetChargeStop")?;
+        let read = || -> Result<(u8, u8)> {
+            Ok((
+                self.read("GetChargePolicy")?.try_into()?,
+                self.read("GetChargeStop")?.try_into()?,
+            ))
+        };
+        let (old_policy, old_limit) = read()?;
         if old_policy > 4 || !(1..=100).contains(&old_limit) {
             return Err(io::Error::other("Unrecognized battery charge configuration").into());
         }
         let policy = if percent == 100 { 0 } else { 4 };
+        if (old_policy, old_limit) == (policy, percent) {
+            return Ok(());
+        }
         let result = (|| {
-            self.write("SetChargeStop", percent)?;
             self.write("SetChargePolicy", policy)?;
-            if self.read("GetChargePolicy")? != u16::from(policy)
-                || (policy != 0 && self.read("GetChargeStop")? != u16::from(percent))
-            {
+            self.write("SetChargeStop", percent)?;
+            if read()? != (policy, percent) {
                 return Err(io::Error::other("Firmware did not confirm the charge limit").into());
             }
             Ok(())
         })();
-        if result.is_err() {
-            let _ = self.write("SetChargeStop", old_limit as u8);
-            let _ = self.write("SetChargePolicy", old_policy as u8);
+        if let Err(failure) = result {
+            let _ = self.write("SetChargePolicy", old_policy);
+            let _ = self.write("SetChargeStop", old_limit);
+            if read().ok() != Some((old_policy, old_limit)) {
+                return Err(io::Error::other(format!(
+                    "{failure}; could not restore the previous charge settings"
+                ))
+                .into());
+            }
+            return Err(failure);
         }
-        result
+        Ok(())
     }
 
     fn charge_limit_value(&self) -> Option<u16> {
@@ -700,8 +710,6 @@ fn memory() -> Option<u16> {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Command {
     Probe,
-    #[serde(skip)]
-    AttachHelper(u32, String),
     Sample,
     #[serde(skip)]
     System(DeviceAction),
@@ -751,79 +759,6 @@ pub enum Reply {
     Quit,
 }
 
-fn ensure_watcher(watcher: &mut Option<Child>) -> io::Result<()> {
-    if settings::hardware_session() {
-        // The helper restores on pipe closure. It must not relaunch its per-user image elevated.
-        return Ok(());
-    }
-    if let Some(child) = watcher.as_mut()
-        && child.try_wait()?.is_none()
-    {
-        return Ok(());
-    }
-    let child = ProcessCommand::new(std::env::current_exe()?)
-        .args(["--watch-cooling", &std::process::id().to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    *watcher = Some(child);
-    Ok(())
-}
-
-pub fn watch_cooling(pid: u32) {
-    if pid == 0 || pid == std::process::id() {
-        return;
-    }
-    let parent = unsafe {
-        OpenProcess(
-            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        )
-    };
-    if parent.is_null() {
-        // The parent can exit before the child starts. In that case the recovery marker
-        // and the instance mutex still decide whether the child may restore cooling.
-        if unsafe { GetLastError() } != ERROR_INVALID_PARAMETER {
-            return;
-        }
-    } else {
-        let mut path = vec![0u16; 32768];
-        let mut length = path.len() as u32;
-        let result =
-            unsafe { QueryFullProcessImageNameW(parent, 0, path.as_mut_ptr(), &mut length) };
-        let matched = result != 0
-            && std::env::current_exe().ok().is_some_and(|own| {
-                use std::os::windows::ffi::OsStrExt;
-                own.as_os_str()
-                    .encode_wide()
-                    .eq(path[..length as usize].iter().copied())
-            });
-        let exited = matched && unsafe { WaitForSingleObject(parent, INFINITE) } == WAIT_OBJECT_0;
-        unsafe { CloseHandle(parent) };
-        if !exited {
-            return;
-        }
-    }
-    if settings::read_num("FanRestorePending") != Some(1) {
-        return;
-    }
-    let mutex = unsafe { CreateMutexW(null(), 0, INSTANCE_MUTEX) };
-    let error = unsafe { GetLastError() };
-    if mutex.is_null() {
-        return;
-    }
-    if error != ERROR_ALREADY_EXISTS
-        && let Ok(machine) = machine()
-        && machine.target()
-        && let Ok(firmware) = Firmware::connect()
-    {
-        let _ = firmware.restore_owned();
-    }
-    unsafe { CloseHandle(mutex) };
-}
-
 fn machine() -> Result<Identity> {
     let wmi = WMIConnection::new()?;
     let records: Vec<Machine> = wmi.query()?;
@@ -857,13 +792,12 @@ impl SelectedCooling {
     }
 }
 
-fn sync_cooling(f: &Firmware, watcher: &mut Option<Child>, saved: &SelectedCooling) -> Result<()> {
+fn sync_cooling(f: &Firmware, saved: &SelectedCooling) -> Result<()> {
     if saved.0.is_some()
         && let Some(mode) = saved.if_changed(f.fan_state()?.mode())
     {
         if mode != Mode::Normal {
             f.authorize()?;
-            ensure_watcher(watcher)?;
         }
         f.change_fan(FanRequest::Select(mode))?;
     }
@@ -925,7 +859,6 @@ fn remember_remote(command: &Command, reply: &Reply) -> io::Result<()> {
 #[derive(Default)]
 pub struct Worker {
     firmware: Option<Firmware>,
-    watcher: Option<Child>,
     target: bool,
     selected_cooling: SelectedCooling,
 }
@@ -935,66 +868,102 @@ impl Worker {
         let result = handle(
             command,
             &mut self.firmware,
-            &mut self.watcher,
             &mut self.target,
             &mut self.selected_cooling,
         );
-        if settings::read_num("FanRestorePending") != Some(1)
-            && let Some(mut child) = self.watcher.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         result.unwrap_or_else(|error| Reply::Error(error.to_string()))
     }
 }
 
-pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
+pub fn launch(window: HWND, smoke: bool) -> (Sender<Command>, Receiver<Reply>) {
     let window = window as usize;
     let (to_worker, commands) = mpsc::channel();
     let (to_ui, replies) = mpsc::channel();
     thread::spawn(move || {
         let mut local = Worker::default();
-        let mut helper: Option<std::fs::File> = None;
+        let mut service: Option<super::hardware_helper::Client> = None;
         let mut last_cpu_sample = None;
         for command in commands {
             let quit = matches!(command, Command::Quit);
-            let mut reply = if let Command::AttachHelper(pid, nonce) = command {
-                match super::hardware_helper::connect(pid, &nonce).and_then(|mut pipe| {
-                    let mut reply = super::hardware_helper::call(&mut pipe, &Command::Probe)?;
+            let mut reply = if smoke || !command.can_use_helper() {
+                local.run(command)
+            } else if matches!(command, Command::Probe) {
+                let connected = if service.is_none() {
+                    super::hardware_helper::Client::connect(window)
+                        .map(|client| service = Some(client))
+                } else {
+                    Ok(())
+                };
+                match connected.and_then(|()| {
+                    let client = service.as_mut().unwrap();
+                    let mut reply = client.call(&Command::Probe)?;
                     if let Reply::Machine {
                         writable: true,
                         access,
+                        reason,
                         ..
                     } = &mut reply
                     {
-                        let requested = settings::read_num("HardwareControl") == Some(1);
-                        if let Reply::Access(enabled) = super::hardware_helper::call(
-                            &mut pipe,
-                            &Command::HardwareAccess(requested),
-                        )? {
-                            *access = enabled;
+                        let requested = settings::read_num("HardwareControl") != Some(0);
+                        match client.call(&Command::HardwareAccess(requested))? {
+                            Reply::Access(enabled) => {
+                                *access = enabled;
+                                if settings::read_num("HardwareControl").is_none() {
+                                    settings::write_num("HardwareControl", u32::from(enabled))?;
+                                }
+                            }
+                            Reply::Error(error) => {
+                                *access = false;
+                                *reason = Some(error);
+                            }
+                            _ => return Err(io::Error::other("Unexpected hardware access reply")),
                         }
                     }
-                    helper = Some(pipe);
                     Ok(reply)
                 }) {
                     Ok(reply) => reply,
-                    Err(error) => Reply::Error(error.to_string()),
+                    Err(error) => {
+                        service = None;
+                        let mut reply = local.run(Command::Probe);
+                        if let Reply::Machine {
+                            writable,
+                            access,
+                            reason,
+                            ..
+                        } = &mut reply
+                        {
+                            *writable = false;
+                            *access = false;
+                            *reason = Some(format!("OpenGCC hardware service: {error}"));
+                        }
+                        reply
+                    }
                 }
-            } else if let Some(pipe) = helper.as_mut().filter(|_| command.can_use_helper()) {
-                let resolved = matches!(command, Command::RestorePreferences)
+            } else if let Some(client) = &mut service {
+                let preferences = matches!(command, Command::RestorePreferences)
                     .then(|| Command::ApplyPreferences(Preferences::load()));
-                match super::hardware_helper::call(pipe, resolved.as_ref().unwrap_or(&command)) {
+                match client.call(preferences.as_ref().unwrap_or(&command)) {
                     Ok(reply) => remember_remote(&command, &reply)
                         .map_or_else(|error| Reply::Error(error.to_string()), |()| reply),
                     Err(error) => {
-                        helper = None;
-                        Reply::Error(format!("AORUS hardware helper disconnected: {error}"))
+                        service = None;
+                        if quit {
+                            Reply::Quit
+                        } else {
+                            unsafe { PostMessageW(window as HWND, super::WM_SERVICE_LOST, 0, 0) };
+                            Reply::Error(format!("OpenGCC hardware service: {error}"))
+                        }
                     }
                 }
             } else {
-                local.run(command)
+                match command {
+                    Command::Sample | Command::Curve => local.run(command),
+                    Command::Quit => Reply::Quit,
+                    Command::Safe | Command::RestorePreferences | Command::SyncCooling => {
+                        Reply::Done
+                    }
+                    _ => Reply::Error("OpenGCC hardware service is unavailable".into()),
+                }
             };
             if let Reply::Machine { target, .. } = &reply {
                 local.target = *target;
@@ -1023,7 +992,6 @@ pub fn launch(window: HWND) -> (Sender<Command>, Receiver<Reply>) {
 fn handle(
     command: Command,
     firmware: &mut Option<Firmware>,
-    watcher: &mut Option<Child>,
     target: &mut bool,
     selected_cooling: &mut SelectedCooling,
 ) -> Result<Reply> {
@@ -1093,7 +1061,7 @@ fn handle(
                 selected_cooling.0 = preferred
                     .cooling
                     .filter(|mode| Mode::SAVED_MODES.contains(mode));
-                let cooling = sync_cooling(f, watcher, selected_cooling);
+                let cooling = sync_cooling(f, selected_cooling);
                 let boost = preferred.boost.map(|value| f.change_boost(value));
                 let charge = preferred
                     .charge_limit
@@ -1110,7 +1078,7 @@ fn handle(
                     result?;
                 }
             } else {
-                sync_cooling(f, watcher, selected_cooling)?;
+                sync_cooling(f, selected_cooling)?;
             }
         }
         return Ok(Reply::Done);
@@ -1183,7 +1151,6 @@ fn handle(
             }
             if mode != Mode::Normal {
                 f.authorize()?;
-                ensure_watcher(watcher)?;
             }
             selected_cooling
                 .record(
@@ -1197,7 +1164,6 @@ fn handle(
         }
         Command::FanKey => {
             f.authorize()?;
-            ensure_watcher(watcher)?;
             let mode = selected_cooling.record(f.change_fan(FanRequest::Cycle)?);
             mode.save()?;
             return Ok(Reply::FanKey(mode));
@@ -1216,7 +1182,6 @@ fn handle(
         }
         Command::Safe => f.restore_owned()?,
         Command::Quit
-        | Command::AttachHelper(..)
         | Command::SyncCooling
         | Command::HardwareAccess(_)
         | Command::RestorePreferences

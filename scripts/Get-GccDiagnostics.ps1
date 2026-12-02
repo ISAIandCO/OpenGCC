@@ -8,21 +8,31 @@ $ErrorActionPreference = 'Stop'
 $pc = Get-CimInstance Win32_ComputerSystem
 $bios = Get-CimInstance Win32_BIOS
 $cpu = @(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name)
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$hardwareService = Get-CimInstance Win32_Service -Filter "Name='OpenGCCHardware'"
+$userProcesses = @(Get-CimInstance Win32_Process -Filter "SessionId=$session AND (Name='OpenGCC.exe' OR Name='OpenGCC.Backend.exe')" |
+    ForEach-Object {
+        $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+        [pscustomobject]@{ Name = $_.Name; CurrentUser = ($owner -and $owner.Sid -eq $identity.User.Value)
+            PrivateMiB = [math]::Round($_.PrivatePageCount / 1MB, 1) }
+    })
+$runEntry = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name OpenGCC -ErrorAction SilentlyContinue
 $firmwareReaders = @()
 $firmwareReadError = $null
-$classes = foreach ($name in 'GB_WMIACPI_Get', 'GB_WMIACPI_Set', 'GB_WMIACPI_Event') {
+$classes = foreach ($name in 'OpenGCC_SE4_Get', 'OpenGCC_SE4_Set', 'OpenGCC_SE4_Event') {
     $class = Get-CimClass -Namespace root/WMI -ClassName $name -ErrorAction SilentlyContinue
     if ($class) {
         $active = $null
         $instanceError = $null
-        if ($name -ne 'GB_WMIACPI_Event') {
+        if ($name -ne 'OpenGCC_SE4_Event') {
             try {
                 $instances = @(Get-CimInstance -Namespace root/WMI -ClassName $name -Filter 'Active = TRUE' -ErrorAction Stop)
                 $active = $instances.Count
-                if ($name -eq 'GB_WMIACPI_Get') { $firmwareReaders = $instances }
+                if ($name -eq 'OpenGCC_SE4_Get') { $firmwareReaders = $instances }
             } catch {
                 $instanceError = $_.Exception.Message
-                if ($name -eq 'GB_WMIACPI_Get') { $firmwareReadError = $instanceError }
+                if ($name -eq 'OpenGCC_SE4_Get') { $firmwareReadError = $instanceError }
             }
         }
         [pscustomobject]@{
@@ -34,7 +44,11 @@ $classes = foreach ($name in 'GB_WMIACPI_Get', 'GB_WMIACPI_Set', 'GB_WMIACPI_Eve
     }
 }
 $report = [ordered]@{
-    Schema = 'OpenGCC.Diagnostics/2'
+    Schema = 'OpenGCC.Diagnostics/3'
+    Elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    UserAutorun = [bool]$runEntry
+    SessionProcesses = $userProcesses
+    HardwareService = if ($hardwareService) { $hardwareService | Select-Object State,StartMode,StartName,ProcessId }
     Manufacturer = $pc.Manufacturer
     Model = $pc.Model
     BIOS = $bios.SMBIOSBIOSVersion
@@ -54,7 +68,7 @@ if ($FirmwareSnapshot) {
         FanCurve = @()
     }
     if ($firmwareReaders.Count -ne 1) {
-        if (!$snapshot.ReadError) { $snapshot.ReadError = 'Expected one active GB_WMIACPI_Get instance.' }
+        if (!$snapshot.ReadError) { $snapshot.ReadError = 'Expected one active OpenGCC_SE4_Get instance.' }
     } else {
         $reader = $firmwareReaders[0]
         $methods = @(
@@ -87,11 +101,11 @@ if ($FirmwareSnapshot) {
     }
     $report.FirmwareSnapshot = $snapshot
 }
-if ($WatchSeconds -gt 0 -and $classes.Name -contains 'GB_WMIACPI_Event') {
+if ($WatchSeconds -gt 0 -and $classes.Name -contains 'OpenGCC_SE4_Event') {
     $subscription = 'OpenGCC-' + [guid]::NewGuid().ToString('N')
     $registered = $false
     try {
-        Register-CimIndicationEvent -Namespace root/WMI -ClassName GB_WMIACPI_Event -SourceIdentifier $subscription | Out-Null
+        Register-CimIndicationEvent -Namespace root/WMI -ClassName OpenGCC_SE4_Event -SourceIdentifier $subscription | Out-Null
         $registered = $true
         $deadline = [DateTime]::UtcNow.AddSeconds($WatchSeconds)
         while ([DateTime]::UtcNow -lt $deadline) {

@@ -1,0 +1,51 @@
+// AORUS 5 SE4 firmware ABI used by OpenGCC. Temperture is the wire parameter name.
+#pragma namespace("\\\\.\\root\\wmi")
+
+[WMI, Dynamic, Provider("WmiProv"), Guid("{ABBC0F6F-8EA1-11D1-00A0-C90629100000}")]
+class OpenGCC_SE4_Get {
+    [key, read] string InstanceName;
+    [read] boolean Active;
+    [WmiMethodId(70), Implemented] void GetCPUFanDuty([out] uint8 Data);
+    [WmiMethodId(71), Implemented] void GetGPUFanDuty([out] uint8 Data);
+    [WmiMethodId(87), Implemented] void GetNvThermalTarget([out] uint8 Data);
+    [WmiMethodId(100), Implemented] void GetChargePolicy([out] uint16 Data);
+    [WmiMethodId(101), Implemented] void GetChargeStop([out] uint16 Data);
+    [WmiMethodId(103), Implemented] void GetStepFanStatus([out] uint16 Data);
+    [WmiMethodId(104), Implemented] void GetFanIndexValue([in] uint8 Index, [out] uint8 Temperture, [out] uint8 Value);
+    [WmiMethodId(106), Implemented] void GetFixedFanStatus([out] uint16 Data);
+    [WmiMethodId(107), Implemented] void GetFixedFanSpeed([out] uint16 Data);
+    [WmiMethodId(113), Implemented] void GetAutoFanStatus([out] uint8 Data);
+    [WmiMethodId(129), Implemented] void GetAIBoostStatus([out] uint8 Data);
+    [WmiMethodId(132), Implemented] void GetEcValueBoostStatus([out] uint8 Data);
+    [WmiMethodId(192), Implemented] void GetBrightness([out] uint8 Data);
+    [WmiMethodId(202), Implemented] void GetTouchPad([out] uint8 Data);
+    [WmiMethodId(225), Implemented] void getCpuTemp([out] uint16 Data);
+    [WmiMethodId(226), Implemented] void getGpuTemp1([out] uint16 Data);
+    [WmiMethodId(228), Implemented] void getRpm1([out] uint16 Data);
+    [WmiMethodId(229), Implemented] void getRpm2([out] uint16 Data);
+    [WmiMethodId(231), Implemented] void GetDynamicBoostStatus([out] uint8 Data);
+};
+
+[WMI, Dynamic, Provider("WmiProv"), Guid("{ABBC0F75-8EA1-11D1-00A0-C90629100000}")]
+class OpenGCC_SE4_Set {
+    [key, read] string InstanceName;
+    [read] boolean Active;
+    [WmiMethodId(71), Implemented] void SetGPUFanDuty([in] uint8 Data, [out] uint8 DataOut);
+    [WmiMethodId(87), Implemented] void SetNvThermalTarget([in] uint8 Data);
+    [WmiMethodId(100), Implemented] void SetChargePolicy([in] uint8 Data, [out] uint8 DataOut);
+    [WmiMethodId(101), Implemented] void SetChargeStop([in] uint8 Data, [out] uint8 DataOut);
+    [WmiMethodId(103), Implemented] void SetStepFanStatus([in] uint8 Data, [out] uint8 DataOut);
+    [WmiMethodId(104), Implemented] void SetFanIndexValue([in] uint8 Index, [in] uint8 Temperture, [in] uint8 Value);
+    [WmiMethodId(106), Implemented] void SetFixedFanStatus([in] uint8 Data, [out] uint8 DataOut);
+    [WmiMethodId(107), Implemented] void SetFixedFanSpeed([in] uint8 Data, [out] uint8 DataOut);
+    [WmiMethodId(113), Implemented] void SetAutoFanStatus([in] uint8 Data, [out] uint8 DataOut);
+    [WmiMethodId(196), Implemented] void SetBrightnessOff([in] uint8 Data, [out] uint8 DataOut);
+    [WmiMethodId(231), Implemented] void SetDynamicBoostStatus([in] uint8 Data);
+};
+
+[WMI, Dynamic, Provider("WmiProv"), Guid("{ABBC0F72-8EA1-11D1-00A0-C90629100000}")]
+class OpenGCC_SE4_Event : WMIEvent {
+    [key, read] string InstanceName;
+    [read] boolean Active;
+    [WmiDataId(1), read] uint8 Data[4];
+};

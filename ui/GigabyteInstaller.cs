@@ -57,7 +57,6 @@ internal static class GigabyteInstaller
         var folder = Directory.CreateTempSubdirectory("OpenGCC-Gigabyte-").FullName;
         var path = Path.Combine(folder, "Setup" + PackageExtension(package));
         bool dragon = IsDragonPackage(package);
-        bool launched = false;
         try
         {
             using (var response = await OpenPackageAsync(package, token).ConfigureAwait(false))
@@ -71,6 +70,7 @@ internal static class GigabyteInstaller
                     bufferSize: 64 * 1024, FileOptions.Asynchronous);
                 var buffer = new byte[128 * 1024];
                 long received = 0;
+                int lastPercent = -1;
                 int count;
                 while ((count = await source.ReadAsync(buffer, token).ConfigureAwait(false)) != 0)
                 {
@@ -78,7 +78,12 @@ internal static class GigabyteInstaller
                     if (received > MaximumPackageBytes || received > size)
                         throw new InvalidDataException("The GIGABYTE installer exceeded its permitted size.");
                     await output.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
-                    if (size is > 0) progress?.Report((double)received / size.Value);
+                    if (size is > 0)
+                    {
+                        int percent = (int)(100 * received / size.Value);
+                        if (percent != lastPercent) progress?.Report(percent / 100d);
+                        lastPercent = percent;
+                    }
                 }
                 if (received == 0 || (size.HasValue && received != size.Value))
                     throw new InvalidDataException("The GIGABYTE installer download is incomplete.");
@@ -96,20 +101,19 @@ internal static class GigabyteInstaller
             {
                 WorkingDirectory = Path.GetDirectoryName(setup)!,
                 UseShellExecute = true
-            });
-            launched = true;
+            }) ?? throw new IOException("Windows did not return an installer process.");
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            if (process.ExitCode is not (0 or 1641 or 3010))
+                throw new InvalidOperationException($"Installer exited with code {process.ExitCode}.");
         }
         finally
         {
-            if (!launched)
+            try
             {
-                try
-                {
-                    Directory.Delete(folder, recursive: true);
-                }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                Directory.Delete(folder, recursive: true);
             }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
     }
 

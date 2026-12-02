@@ -10,9 +10,9 @@ mod settings;
 
 use std::io;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
-use windows_sys::core::{GUID, PCWSTR, w};
+use windows_sys::core::GUID;
 
-const INSTANCE_MUTEX: PCWSTR = w!("Local\\OpenGCC.ControlPanel");
+const WM_SERVICE_LOST: u32 = WM_APP + 6;
 const WM_WORK: u32 = WM_APP + 1;
 const WM_ACPI_KEY: u32 = WM_APP + 3;
 const GUID_BATTERY: GUID = GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1);

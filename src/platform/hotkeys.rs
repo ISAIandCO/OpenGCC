@@ -11,10 +11,9 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows_sys::Win32::System::Power::POWERBROADCAST_SETTING;
 use windows_sys::Win32::UI::Input::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer};
+use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use windows_sys::core::GUID;
 
-use super::WM_ACPI_KEY;
 use crate::model::{Hotkey, hid_action};
 
 const USAGES: [(u16, u16); 5] = [
@@ -317,15 +316,28 @@ struct Event {
     data: Vec<u8>,
 }
 
-pub fn subscribe(window: HWND) -> oneshot::Sender<()> {
+pub struct Subscription {
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub fn subscribe(emit: impl Fn(u8, u8) -> bool + Send + 'static) -> Subscription {
     let (stop, closed) = oneshot::channel();
-    let window = window as usize;
-    thread::spawn(move || {
+    let thread = thread::spawn(move || {
         block_on(async {
             let Ok(wmi) = wmi::WMIConnection::with_namespace_path("ROOT\\WMI") else {
                 return;
             };
-            let Ok(events) = wmi.async_raw_notification::<Event>("SELECT * FROM GB_WMIACPI_Event")
+            let Ok(events) = wmi.async_raw_notification::<Event>("SELECT * FROM OpenGCC_SE4_Event")
             else {
                 return;
             };
@@ -338,18 +350,15 @@ pub fn subscribe(window: HWND) -> oneshot::Sender<()> {
                 if let Ok(event) = item
                     && let [code, state, _, _] = event.data.as_slice()
                     && matches!(*code, 202 | 204 | 246)
+                    && !emit(*code, *state)
                 {
-                    unsafe {
-                        PostMessageW(
-                            window as HWND,
-                            WM_ACPI_KEY,
-                            usize::from(*code),
-                            isize::from(*state),
-                        )
-                    };
+                    break;
                 }
             }
         });
     });
-    stop
+    Subscription {
+        stop: Some(stop),
+        thread: Some(thread),
+    }
 }

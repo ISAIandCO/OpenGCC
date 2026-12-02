@@ -1,0 +1,4 @@
+#pragma namespace("\\\\.\\root\\wmi")
+#pragma deleteclass("OpenGCC_SE4_Get", NOFAIL)
+#pragma deleteclass("OpenGCC_SE4_Set", NOFAIL)
+#pragma deleteclass("OpenGCC_SE4_Event", NOFAIL)

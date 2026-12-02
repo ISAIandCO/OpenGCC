@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using Microsoft.UI.Xaml;
 
 namespace OpenGCC;
@@ -15,6 +17,21 @@ public partial class App : Application
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
         var commandLine = Environment.GetCommandLineArgs();
+        if (commandLine.Length >= 2 && commandLine[1] == "--prepare-install")
+        {
+            try
+            {
+                if (commandLine.Length == 3 && MainWindow.ReadAorusBios() is not null)
+                    await ComponentSetup.ImportProfilesAsync(commandLine[2]);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error.Message);
+                Environment.ExitCode = 1;
+            }
+            finally { Exit(); }
+            return;
+        }
         bool smoke = commandLine.Contains("--smoke-test");
         bool hidden = !smoke && (commandLine.Contains("--start-hidden") || commandLine.Contains("--tray"));
         int waitIndex = Array.IndexOf(commandLine, "--wait-for");
@@ -29,20 +46,22 @@ public partial class App : Application
             catch (ArgumentException) { }
             catch (TimeoutException) { Exit(); return; }
         }
-        if (!smoke)
-        {
-            activate = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\OpenGCC.WinUI.Activate");
-            instance = new Mutex(false, @"Local\OpenGCC.WinUI", out bool first);
-            if (!first)
-            {
-                if (!hidden) activate.Set();
-                Exit();
-                return;
-            }
-        }
-
         try
         {
+            if (!smoke)
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                var name = @"Local\OpenGCC.WinUI." + (identity.User?.Value ?? throw new InvalidOperationException("Windows user SID unavailable."));
+                activate = new EventWaitHandle(false, EventResetMode.AutoReset, name + ".Activate");
+                instance = new Mutex(false, name, out bool first);
+                if (!first)
+                {
+                    if (!hidden) activate.Set();
+                    Exit();
+                    return;
+                }
+            }
+
             window = new MainWindow(smoke);
             if (activate is not null)
                 activationListener = ThreadPool.RegisterWaitForSingleObject(activate,
@@ -70,6 +89,11 @@ public partial class App : Application
             }
             else if (window is not null)
                 window.Report(error.Message, true);
+            else
+            {
+                MessageBox(0, error.Message, "OpenGCC", 0x10);
+                Exit();
+            }
         }
         finally
         {
@@ -80,4 +104,10 @@ public partial class App : Application
             }
         }
     }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBox(nint window, string message, string caption, uint flags);
+
+    [DllImport("user32.dll")]
+    internal static extern uint GetDpiForWindow(nint window);
 }
