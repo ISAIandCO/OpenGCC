@@ -502,7 +502,7 @@ impl Firmware {
                 self.writer()?.needs(&["SetFanIndexValue"])?;
                 let existing = self.read_curve()?;
                 if !safe_curve(&existing, &proposed) {
-                    return Err(io::Error::other("Curve must preserve firmware slots, increase cooling, and reach full speed by 85 °C").into());
+                    return Err(io::Error::other("Curve must preserve firmware slots, respect the cooling limits, and reach full speed by 85 °C").into());
                 }
                 Some(existing)
             }

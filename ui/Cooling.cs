@@ -190,7 +190,8 @@ internal sealed partial class MainWindow
             access.Text = AccessStatus();
             var data = curve.Property("points");
             origin.Text = curve.Flag("editable") == true
-                ? T("Drag a point or edit its values. Changes can increase cooling.", "Перетащите точку или измените её значения. Правки могут усилить охлаждение.")
+                ? T("Drag a point or edit its values. You can move the last point right within the cooling limits.",
+                    "Перетащите точку или измените её значения. Последнюю точку можно сдвинуть вправо в пределах, заданных профилем охлаждения.")
                 : data.ValueKind == JsonValueKind.Array
                     ? T("Saved preview. Read the active firmware curve to edit it.", "Сохранённая кривая. Для правки считайте активную кривую из прошивки.")
                     : T("Read the active firmware curve to edit it.", "Считайте активную кривую из прошивки для редактирования.");
