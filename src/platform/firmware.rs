@@ -15,7 +15,8 @@ use wmi::{IWbemClassWrapper, Variant, WMIConnection};
 use super::devices::{self, Disk};
 use super::{WM_WORK, lighting, power, settings};
 use crate::model::{
-    Curve, FanPoint, FirmwareProfile, MAX_DUTY, POINTS, can_activate_curve, curve_len, safe_curve,
+    Curve, FanPoint, FirmwareProfile, MAX_DUTY, POINTS, can_activate_curve, curve_len,
+    valid_curve_edit,
 };
 
 const COOLING_METHODS: &[&str] = &[
@@ -275,10 +276,7 @@ impl FanRequest {
         match self {
             Self::Select(mode) => {
                 if mode == Mode::Curve && !can_activate_curve(&read_curve()?) {
-                    return Err(io::Error::other(
-                        "Stored curve does not meet the safe cooling limits",
-                    )
-                    .into());
+                    return Err(io::Error::other("Stored fan table is invalid").into());
                 }
                 Ok((mode, None))
             }
@@ -501,8 +499,8 @@ impl Firmware {
             Some(proposed) => {
                 self.writer()?.needs(&["SetFanIndexValue"])?;
                 let existing = self.read_curve()?;
-                if !safe_curve(&existing, &proposed) {
-                    return Err(io::Error::other("Curve must preserve firmware slots, respect the cooling limits, and reach full speed by 85 °C").into());
+                if !valid_curve_edit(&existing, &proposed) {
+                    return Err(io::Error::other("Curve must preserve the firmware slots, use ordered points, and end with nonzero PWM").into());
                 }
                 Some(existing)
             }

@@ -4,7 +4,7 @@ use super::{
     display, firmware, hotkeys, power, settings,
 };
 use crate::model::{
-    Curve, FirmwareProfile, Hotkey, PowerProfile, curve_len, move_curve_point, safe_curve,
+    Curve, FirmwareProfile, Hotkey, PowerProfile, curve_len, move_curve_point, valid_curve_edit,
 };
 use firmware::{Command, Mode, Reply};
 use serde_json::{Value, json};
@@ -54,13 +54,13 @@ fn error(id: Option<u64>, message: impl ToString) {
     send(json!({"id": id, "event": "error", "error": message.to_string()}));
 }
 
-fn curve_json(curve: Curve) -> Value {
-    json!(curve_len(&curve).map(|len| {
+fn curve_json(curve: &Curve, len: usize) -> Value {
+    json!(
         curve[..len]
             .iter()
             .map(|point| [point.temperature, point.duty])
             .collect::<Vec<_>>()
-    }))
+    )
 }
 
 struct Bridge {
@@ -203,12 +203,18 @@ impl Bridge {
     }
 
     fn curve_state(&self) -> Value {
-        let applicable = self
+        let baseline_len = self.baseline.as_ref().and_then(curve_len);
+        let points = self.draft.as_ref().and_then(|draft| {
+            baseline_len
+                .or_else(|| curve_len(draft))
+                .map(|len| curve_json(draft, len))
+        });
+        let valid = self
             .baseline
             .zip(self.draft)
-            .is_some_and(|(before, after)| before != after && safe_curve(&before, &after));
-        json!({"points": self.draft.map(curve_json), "applicable": applicable,
-            "editable": self.baseline.is_some()})
+            .is_some_and(|(before, after)| valid_curve_edit(&before, &after));
+        json!({"points": points, "applicable": valid && self.baseline != self.draft,
+            "editable": baseline_len.is_some(), "valid": valid})
     }
 
     fn request(&mut self, request: Value) {
@@ -325,10 +331,11 @@ impl Bridge {
             "curve" => Command::Curve,
             "curveSet" => {
                 let (before, after) = self.baseline.zip(self.draft).ok_or_else(invalid)?;
-                if before == after || !safe_curve(&before, &after) {
-                    return Err(
-                        io::Error::other("The draft does not satisfy the cooling limits").into(),
-                    );
+                if before == after || !valid_curve_edit(&before, &after) {
+                    return Err(io::Error::other(
+                        "The draft does not satisfy the fan table format",
+                    )
+                    .into());
                 }
                 Command::Fan(Mode::Curve, Some(after))
             }

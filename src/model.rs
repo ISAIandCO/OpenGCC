@@ -126,11 +126,6 @@ pub fn read_vcgt(profile: &[u8]) -> Option<[[u16; 256]; 3]> {
 
 pub const POINTS: usize = 15;
 pub const MAX_DUTY: u8 = 229;
-const FULL_DUTY_BY: u8 = 85;
-const OEM_HOT_TEMPERATURE: u8 = 75;
-const OEM_HOT_DUTY: u8 = 226;
-const OEM_RAMP_TEMPERATURE: u8 = 71;
-const OEM_RAMP_DUTY: u8 = 146;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
@@ -152,7 +147,6 @@ fn curve_shape(curve: &Curve) -> Option<(usize, usize)> {
     if points
         .iter()
         .any(|p| p.temperature > 100 || p.duty > MAX_DUTY)
-        || points[1..].contains(&FanPoint::default())
         || points
             .windows(2)
             .any(|p| p[0].temperature > p[1].temperature)
@@ -179,56 +173,14 @@ pub fn curve_len(curve: &Curve) -> Option<usize> {
     curve_shape(curve).map(|(len, _)| len)
 }
 
-fn holds_duty(points: &[FanPoint], len: usize, temperature: u8, duty: u8) -> bool {
-    points[..len]
-        .iter()
-        .position(|p| p.temperature <= temperature && p.duty >= duty)
-        .is_some_and(|index| points[index..].iter().all(|p| p.duty >= duty))
-}
-
 pub fn can_activate_curve(curve: &Curve) -> bool {
-    let Some((len, slots)) = curve_shape(curve) else {
-        return false;
-    };
-    let points = &curve[..slots];
-    // The validated FB0F OEM table holds 226–227 PWM from 75 °C.
-    holds_duty(points, len, OEM_HOT_TEMPERATURE, OEM_HOT_DUTY)
-        || holds_duty(points, len, FULL_DUTY_BY, MAX_DUTY)
+    curve_shape(curve)
+        .is_some_and(|(len, slots)| curve[len - 1..slots].iter().all(|point| point.duty > 0))
 }
 
-fn terminal_temperature_limit(earlier: &[FanPoint], current: u8) -> u8 {
-    // When delaying the last point, keep the hot end of the verified FB0F OEM
-    // curve: PWM 146 at 71 °C and at least PWM 226 from 75 °C.
-    if !holds_duty(earlier, earlier.len(), OEM_RAMP_TEMPERATURE, OEM_RAMP_DUTY) {
-        return current;
-    }
-    let limit = if holds_duty(earlier, earlier.len(), OEM_HOT_TEMPERATURE, OEM_HOT_DUTY) {
-        FULL_DUTY_BY
-    } else {
-        OEM_HOT_TEMPERATURE
-    };
-    current.max(limit)
-}
-
-pub fn safe_curve(before: &Curve, after: &Curve) -> bool {
-    let Some((len, slots)) = curve_shape(before) else {
-        return false;
-    };
-    if curve_shape(after) != Some((len, slots)) {
-        return false;
-    }
-    let terminal = len - 1;
-    let terminal_limit =
-        terminal_temperature_limit(&after[..terminal], before[terminal].temperature);
-    holds_duty(&after[..slots], len, FULL_DUTY_BY, MAX_DUTY)
-        && after[terminal].temperature <= terminal_limit
-        && before[..slots]
-            .iter()
-            .zip(after)
-            .enumerate()
-            .all(|(index, (old, new))| {
-                new.duty >= old.duty && (index >= terminal || new.temperature <= old.temperature)
-            })
+pub fn valid_curve_edit(before: &Curve, after: &Curve) -> bool {
+    curve_shape(before).is_some_and(|shape| curve_shape(after) == Some(shape))
+        && can_activate_curve(after)
 }
 
 pub fn move_curve_point(
@@ -241,42 +193,19 @@ pub fn move_curve_point(
     let Some((len, slots)) = curve_shape(original) else {
         return false;
     };
-    if curve_shape(draft) != Some((len, slots)) || index >= len {
-        return false;
-    }
-    let end = if index + 1 == len { slots } else { index + 1 };
-    let previous = index.checked_sub(1).map(|p| draft[p]);
-    let next = (index + 1 < len).then(|| draft[index + 1]);
-    let min_t = previous.map_or(0, |p| p.temperature.saturating_add(1));
-    let max_t = next.map_or_else(
-        || terminal_temperature_limit(&draft[..index], original[index].temperature),
-        |p| {
-            original[index]
-                .temperature
-                .min(p.temperature.saturating_sub(1))
-        },
-    );
-    let min_d = original[index..end]
-        .iter()
-        .map(|p| p.duty)
-        .max()
-        .unwrap_or(0)
-        .max(previous.map_or(0, |p| p.duty));
-    let max_d = draft[end..slots]
-        .iter()
-        .map(|p| p.duty)
-        .min()
-        .unwrap_or(MAX_DUTY);
-    if min_t > max_t || min_d > max_d {
+    if index >= len {
         return false;
     }
     let next_point = FanPoint {
-        temperature: temperature.clamp(min_t, max_t),
-        duty: duty.clamp(min_d, max_d),
+        temperature: temperature.min(100),
+        duty: duty.min(MAX_DUTY),
     };
     if next_point == draft[index] {
         return false;
     }
+    // A draft may be out of order while the user moves several points.
+    // Use the firmware layout to keep the last point and its padding together.
+    let end = if index + 1 == len { slots } else { index + 1 };
     draft[index..end].fill(next_point);
     true
 }
@@ -416,111 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn fan_curve_preserves_slot_count_and_increases_cooling() {
-        let mut current = Curve::default();
-        current[0] = FanPoint {
-            temperature: 35,
-            duty: 60,
-        };
-        current[1] = FanPoint {
-            temperature: 60,
-            duty: 135,
-        };
-        current[2] = FanPoint {
-            temperature: 90,
-            duty: 229,
-        };
-        let mut safer = current;
-        safer[1].duty = 160;
-        safer[2].temperature = 83;
-        assert!(safe_curve(&current, &safer));
-        assert!(!safe_curve(&current, &current));
-        safer[1].duty = 100;
-        assert!(!safe_curve(&current, &safer));
-        safer[1].duty = 160;
-        safer[3] = FanPoint {
-            temperature: 90,
-            duty: 229,
-        };
-        assert!(!safe_curve(&current, &safer));
-        safer[1] = FanPoint {
-            temperature: 30,
-            duty: 160,
-        };
-        assert!(!safe_curve(&current, &safer));
-    }
-
-    #[test]
-    fn dragging_a_curve_point_preserves_the_firmware_envelope() {
-        let mut baseline = Curve::default();
-        baseline[0] = FanPoint {
-            temperature: 30,
-            duty: 70,
-        };
-        baseline[1] = FanPoint {
-            temperature: 60,
-            duty: 130,
-        };
-        baseline[2] = FanPoint {
-            temperature: 85,
-            duty: MAX_DUTY,
-        };
-        let mut draft = baseline;
-        assert!(move_curve_point(&baseline, &mut draft, 1, 21, 100));
-        assert_eq!(
-            draft[1],
-            FanPoint {
-                temperature: 31,
-                duty: 130
-            }
-        );
-        assert!(move_curve_point(&baseline, &mut draft, 1, 80, 190));
-        assert_eq!(
-            draft[1],
-            FanPoint {
-                temperature: 60,
-                duty: 190
-            }
-        );
-        assert!(safe_curve(&baseline, &draft));
-        assert!(!move_curve_point(&baseline, &mut draft, 3, 80, 190));
-    }
-
-    #[test]
-    fn gcc_terminal_padding_is_part_of_the_safe_curve() {
-        let terminal = FanPoint {
-            temperature: 75,
-            duty: 226,
-        };
-        let mut current = [terminal; POINTS];
-        for (point, (temperature, duty)) in
-            current
-                .iter_mut()
-                .zip([(19, 0), (36, 0), (50, 9), (59, 38), (65, 84), (71, 146)])
-        {
-            *point = FanPoint { temperature, duty };
-        }
-        current[6].duty = 227;
-        assert_eq!(curve_len(&current), Some(7));
-        assert!(can_activate_curve(&current));
-        assert!(!safe_curve(&current, &current));
-        let mut too_low = current;
-        too_low[14].duty = 225;
-        assert!(!can_activate_curve(&too_low));
-        let mut draft = current;
-        draft[6].duty = MAX_DUTY;
-        assert!(!safe_curve(&current, &draft));
-        draft = current;
-        assert!(move_curve_point(&current, &mut draft, 6, 74, MAX_DUTY));
-        assert!(safe_curve(&current, &draft));
-        assert!(draft[6..].iter().all(|point| *point == draft[6]));
-        draft[14] = FanPoint::default();
-        assert!(!safe_curve(&current, &draft));
-        assert_eq!(curve_len(&Curve::default()), None);
-    }
-
-    #[test]
-    fn terminal_point_can_return_to_oem_temperature_without_weakening_the_hot_ramp() {
+    fn editing_preserves_firmware_slots_and_accepts_lower_pwm() {
         let baseline = std::array::from_fn(|index| {
             let (temperature, duty) = [(18, 0), (35, 0), (50, 6), (58, 36), (64, 82), (70, 146)]
                 .get(index)
@@ -529,29 +354,90 @@ mod tests {
             FanPoint { temperature, duty }
         });
         let mut draft = baseline;
-        assert!(move_curve_point(&baseline, &mut draft, 6, 90, MAX_DUTY));
-        assert_eq!(&draft[..6], &baseline[..6]);
-        assert!(
-            draft[6..]
-                .iter()
-                .all(|p| p.temperature == 75 && p.duty == MAX_DUTY)
+        assert!(move_curve_point(&baseline, &mut draft, 0, 0, 0));
+        assert!(move_curve_point(&baseline, &mut draft, 2, 52, 4));
+        assert!(move_curve_point(&baseline, &mut draft, 6, 100, 200));
+        assert_eq!(draft[0], FanPoint::default());
+        assert_eq!(
+            draft[2],
+            FanPoint {
+                temperature: 52,
+                duty: 4
+            }
         );
-        assert!(safe_curve(&baseline, &draft));
+        assert!(draft[6..].iter().all(|point| *point
+            == FanPoint {
+                temperature: 100,
+                duty: 200
+            }));
+        assert!(valid_curve_edit(&baseline, &draft));
+        assert!(can_activate_curve(&draft));
 
-        draft[6..].iter_mut().for_each(|p| p.temperature = 76);
-        assert!(!safe_curve(&baseline, &draft));
-        let mut weaker = baseline;
-        weaker[5].duty = 145;
-        let mut draft = weaker;
-        assert!(!move_curve_point(&weaker, &mut draft, 6, 75, MAX_DUTY));
-        draft[6..].iter_mut().for_each(|p| p.temperature = 75);
-        assert!(!safe_curve(&weaker, &draft));
+        draft[14] = FanPoint::default();
+        assert!(!valid_curve_edit(&baseline, &draft));
+        assert!(!move_curve_point(&baseline, &mut draft, 7, 80, 190));
+    }
 
+    #[test]
+    fn editor_keeps_out_of_order_points_until_the_user_repairs_the_draft() {
+        let mut baseline = Curve::default();
+        baseline[..3].copy_from_slice(&[
+            FanPoint {
+                temperature: 30,
+                duty: 70,
+            },
+            FanPoint {
+                temperature: 60,
+                duty: 130,
+            },
+            FanPoint {
+                temperature: 85,
+                duty: MAX_DUTY,
+            },
+        ]);
         let mut draft = baseline;
-        assert!(move_curve_point(&baseline, &mut draft, 5, 70, OEM_HOT_DUTY));
-        assert!(move_curve_point(&baseline, &mut draft, 6, 90, MAX_DUTY));
-        assert_eq!(draft[6].temperature, FULL_DUTY_BY);
-        assert!(safe_curve(&baseline, &draft));
+        assert!(move_curve_point(&baseline, &mut draft, 1, 100, 0));
+        assert_eq!(
+            draft[1],
+            FanPoint {
+                temperature: 100,
+                duty: 0
+            }
+        );
+        assert!(!valid_curve_edit(&baseline, &draft));
+        assert!(move_curve_point(&baseline, &mut draft, 1, 65, 110));
+        assert!(valid_curve_edit(&baseline, &draft));
+
+        for point in &mut draft[..3] {
+            point.duty = 0;
+        }
+        assert!(!can_activate_curve(&draft));
+        assert!(!valid_curve_edit(&baseline, &draft));
+    }
+
+    #[test]
+    fn gcc_terminal_padding_with_individual_duties_remains_supported() {
+        let mut stored = [FanPoint {
+            temperature: 75,
+            duty: 226,
+        }; POINTS];
+        for (point, (temperature, duty)) in
+            stored
+                .iter_mut()
+                .zip([(19, 0), (36, 0), (50, 9), (59, 38), (65, 84), (71, 146)])
+        {
+            *point = FanPoint { temperature, duty };
+        }
+        stored[6].duty = 227;
+        assert_eq!(curve_len(&stored), Some(7));
+        assert!(can_activate_curve(&stored));
+
+        let mut edited = stored;
+        assert!(!move_curve_point(&stored, &mut edited, 6, 75, 227));
+        assert_eq!(edited, stored);
+        assert!(move_curve_point(&stored, &mut edited, 6, 100, 229));
+        assert!(valid_curve_edit(&stored, &edited));
+        assert_eq!(curve_len(&Curve::default()), None);
     }
 
     #[test]
