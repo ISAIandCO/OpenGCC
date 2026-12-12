@@ -249,28 +249,47 @@ pub fn move_curve_point(
     true
 }
 
-pub fn supported_model(manufacturer: &str, model: &str, bios: &str, cpu: &str) -> bool {
-    let manufacturer = manufacturer.trim().to_ascii_uppercase();
-    let model = model
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_uppercase();
-    if !matches!(
-        manufacturer.as_str(),
-        "GIGABYTE" | "GIGABYTE TECHNOLOGY CO., LTD."
-    ) {
-        return false;
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum FirmwareProfile {
+    Se4Fb0f,
+}
+
+#[cfg(windows)]
+impl FirmwareProfile {
+    pub fn detect(
+        manufacturer: &str,
+        model: &str,
+        sku: &str,
+        bios: &str,
+        cpu: &str,
+    ) -> Option<Self> {
+        let manufacturer = manufacturer.trim().to_ascii_uppercase();
+        let model = model.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        (matches!(
+            manufacturer.as_str(),
+            "GIGABYTE" | "GIGABYTE TECHNOLOGY CO., LTD."
+        ) && ["AORUS 5 SE", "AORUS 5 SE4"]
+            .iter()
+            .any(|name| model.eq_ignore_ascii_case(name))
+            && sku.trim().eq_ignore_ascii_case("RX5MSE")
+            && bios.trim().eq_ignore_ascii_case("FB0F")
+            && cpu
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .any(|token| token.eq_ignore_ascii_case("i7-12700H")))
+        .then_some(Self::Se4Fb0f)
     }
-    match model.as_str() {
-        "AORUS 5 SE4" => true,
-        "AORUS 5 SE" => {
-            matches!(bios.trim().to_ascii_uppercase().as_str(), "FB0E" | "FB0F")
-                && cpu
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                    .any(|token| token.eq_ignore_ascii_case("i7-12700H"))
+
+    pub const fn wmi_classes(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Se4Fb0f => ("OpenGCC_SE4_Get", "OpenGCC_SE4_Set", "OpenGCC_SE4_Event"),
         }
-        _ => false,
+    }
+
+    pub const fn vendor_brightness(self, usage: (u16, u16)) -> bool {
+        match self {
+            Self::Se4Fb0f => matches!(usage, (0xff02, 1)),
+        }
     }
 }
 
@@ -337,42 +356,31 @@ mod tests {
         assert!(white_point(0).is_none());
     }
 
+    #[cfg(windows)]
     #[test]
-    fn exact_target_and_vendor_packets_exclude_neighbor_models_and_other_input() {
-        let matches =
-            |model, bios, cpu| supported_model("GIGABYTE Technology Co., Ltd.", model, bios, cpu);
-        assert!(matches(" AORUS  5 SE4 ", "", ""));
-        for bios in ["FB0E", "FB0F"] {
-            assert!(matches(
-                "AORUS 5 SE",
-                bios,
-                "12th Gen Intel(R) Core(TM) i7-12700H"
-            ));
-        }
-        assert!(!matches("AORUS 5 SE", "FB0F", "Intel Core i7-13700H"));
-        assert!(!matches("AORUS 5 SE", "FB0F", ""));
-        assert!(!matches("AORUS 5 SE", "FB99", "Intel Core i7-12700H"));
-        assert!(!matches("AORUS 15 SE4", "FB0F", "Intel Core i7-12700H"));
-        assert!(!matches("AORUS 5 SE5", "FB0F", "Intel Core i7-12700H"));
-        assert!(!supported_model("Other", "AORUS 5 SE4", "", ""));
-        for (code, key) in [
-            (0x84, Hotkey::Fan),
-            (0x80, Hotkey::Display),
-            (0x88, Hotkey::Ai),
-            (0x7c, Hotkey::Wifi),
-            (0x7d, Hotkey::BrightnessDown),
-            (0x7e, Hotkey::BrightnessUp),
-            (0x81, Hotkey::Touchpad),
-        ] {
-            assert_eq!(hid_action(&[4, 0, 0, code]), Some(key));
-            assert_eq!(hid_action(&[0, 0, 0, code]), None);
-        }
-        for report in [[4, 1, 0, 0], [4, 1, 32, 0], [4, 9, 2, 2], [4, 0xa0, 0, 24]] {
-            assert_eq!(hid_action(&report), Some(Hotkey::KeyboardLight));
-        }
-        for unrelated in [[4, 4, 2, 2], [4, 1, 3, 0], [4, 9, 2, 3]] {
-            assert_eq!(hid_action(&unrelated), None);
-        }
+    fn firmware_profile_requires_verified_sku_bios_and_processor() {
+        let profile = |model, sku, bios, cpu| {
+            FirmwareProfile::detect("GIGABYTE Technology Co., Ltd.", model, sku, bios, cpu)
+        };
+        let cpu = "12th Gen Intel Core i7-12700H";
+        assert_eq!(
+            profile(" AORUS  5 SE4 ", "rx5mse", "FB0F", cpu),
+            Some(FirmwareProfile::Se4Fb0f)
+        );
+        assert_eq!(
+            profile("AORUS 5 SE", "RX5MSE", "FB0F", cpu),
+            Some(FirmwareProfile::Se4Fb0f)
+        );
+        assert_eq!(profile("AORUS 5 SE4", "RX5MSE", "FB99", cpu), None);
+        assert_eq!(profile("AORUS 5 SE4", "", "FB0F", cpu), None);
+        assert_eq!(profile("AORUS 5 SE4", "RX5MVE", "FB0F", cpu), None);
+        assert_eq!(profile("AORUS 5 SE", "RX5MSE", "FB0E", cpu), None);
+        assert_eq!(profile("AORUS 5 SE", "RX5MSE", "FB0F", "i7-13700H"), None);
+        assert_eq!(profile("AORUS 15 SE4", "RX5MSE", "FB0F", cpu), None);
+        assert_eq!(
+            FirmwareProfile::detect("Other", "AORUS 5 SE4", "RX5MSE", "FB0F", cpu),
+            None
+        );
     }
 
     #[test]

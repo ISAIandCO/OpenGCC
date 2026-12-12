@@ -1,10 +1,10 @@
 [package]
 name = "opengcc"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
-description = "Native Windows control panel for the Gigabyte AORUS 5 SE4"
+description = "Native Windows control panel with verified GIGABYTE firmware profiles"
 
 [[bin]]
 name = "OpenGCC"

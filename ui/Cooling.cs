@@ -25,8 +25,11 @@ internal sealed partial class MainWindow
         var setMode = FollowSelection(mode, scenarioSetting: true);
         modes.Children.Add(mode);
         modes.Children.Add(ActionButton(T("Apply mode", "Применить режим"), () =>
-            RunAsync("fan", modesInOrder[mode.SelectedIndex], sampleAfter: true),
-            () => CanWrite && mode.SelectedIndex >= 0, true));
+        {
+            string requested = modesInOrder[mode.SelectedIndex];
+            return RunAsync("fan", requested, _ => confirmedFanMode = requested, sampleAfter: true);
+        }, () => CanWrite && FirmwareSupports("cooling") && mode.SelectedIndex >= 0 &&
+            (modesInOrder[mode.SelectedIndex] != "Curve" || FirmwareSupports("curve")), true));
         mode.SelectionChanged += (_, _) => UpdateControls();
         modes.Children.Add(Text(T("Fn + Esc selects the next available mode.", "Fn + Esc включает следующий доступный режим.")));
 
@@ -65,8 +68,13 @@ internal sealed partial class MainWindow
         editor.Children.Add(ActionButton(T("Reset edits", "Сбросить правки"),
             () => RunAsync("curveReset", null, data => curve = data), editable));
         editor.Children.Add(ActionButton(T("Apply curve", "Применить кривую"),
-            () => RunAsync("curveSet", null, data => curve = data, sampleAfter: true),
-            () => CanWrite && system.Number("source") == 1 && curve.Flag("applicable") == true, true));
+            () => RunAsync("curveSet", null, data =>
+            {
+                curve = data;
+                confirmedFanMode = "Curve";
+            }, sampleAfter: true),
+            () => CanWrite && FirmwareSupports("curve") && system.Number("source") == 1 &&
+                curve.Flag("applicable") == true, true));
         Pair(modes, editor);
 
         Task EditPointAsync(int index, double temp, double percent)
@@ -175,8 +183,9 @@ internal sealed partial class MainWindow
         int? previousCpu = null;
         updatePage = () =>
         {
-            active.Text = ModeName(telemetry.Text("mode"));
-            setMode(Array.IndexOf(modesInOrder, telemetry.Text("mode")));
+            string? observedMode = confirmedFanMode ?? telemetry.Text("mode");
+            active.Text = ModeName(observedMode);
+            setMode(Array.IndexOf(modesInOrder, observedMode));
             sensors.Text = $"CPU {Reading(telemetry, "cpu", " °C")}    GPU {Reading(telemetry, "gpu", " °C")}\n{FanReadings()}";
             access.Text = AccessStatus();
             var data = curve.Property("points");

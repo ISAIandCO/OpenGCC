@@ -1,14 +1,18 @@
 use super::{
-    WM_ACPI_KEY, WM_WORK, devices::DeviceAction, display, firmware, hotkeys, power, settings,
+    WM_ACPI_KEY, WM_WORK,
+    devices::{self, DeviceAction, Devices},
+    display, firmware, hotkeys, power, settings,
 };
-use crate::model::{Curve, Hotkey, PowerProfile, curve_len, move_curve_point, safe_curve};
+use crate::model::{
+    Curve, FirmwareProfile, Hotkey, PowerProfile, curve_len, move_curve_point, safe_curve,
+};
 use firmware::{Command, Mode, Reply};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::*;
@@ -18,6 +22,24 @@ use windows_sys::core::w;
 
 const REQUEST: u32 = WM_APP + 5;
 const SERVICE_TIMER: usize = 90;
+const WM_DEVICES: u32 = WM_APP + 7;
+type DeviceRequest = (Option<u64>, DeviceAction);
+type DeviceReply = (Option<u64>, DeviceAction, Result<Devices, String>);
+
+fn device_worker(window: HWND, replies: Sender<DeviceReply>) -> Sender<DeviceRequest> {
+    let (sender, commands) = mpsc::channel::<DeviceRequest>();
+    let window = window as usize;
+    std::thread::spawn(move || {
+        for (id, action) in commands {
+            let result = devices::controls(action).map_err(|error| error.to_string());
+            if replies.send((id, action, result)).is_err() {
+                break;
+            }
+            unsafe { PostMessageW(window as HWND, WM_DEVICES, 0, 0) };
+        }
+    });
+    sender
+}
 
 fn send(value: Value) {
     let mut output = io::stdout().lock();
@@ -49,9 +71,17 @@ struct Bridge {
     pending: VecDeque<Option<u64>>,
     display: display::Display,
     events: Vec<HPOWERNOTIFY>,
-    keys: [Option<Instant>; 8],
-    device_keys: hotkeys::DeviceKeys,
-    target: bool,
+    fan_keys: hotkeys::PairedEvents,
+    lighting_keys: hotkeys::PairedEvents,
+    wifi_key: hotkeys::WifiKey,
+    device_commands: Sender<DeviceRequest>,
+    brightness_commands: Sender<DeviceRequest>,
+    device_replies: Receiver<DeviceReply>,
+    pending_devices: usize,
+    observed_brightness: Option<u8>,
+    quit_id: Option<u64>,
+    profile: Option<FirmwareProfile>,
+    capabilities: firmware::FirmwareCapabilities,
     connected: bool,
     writable: bool,
     access: bool,
@@ -74,6 +104,73 @@ impl Bridge {
         }
     }
 
+    fn device(&mut self, id: Option<u64>, action: DeviceAction) {
+        let worker = if action.changes_brightness() {
+            &self.brightness_commands
+        } else {
+            &self.device_commands
+        };
+        if worker.send((id, action)).is_ok() {
+            self.pending_devices += 1;
+        } else {
+            error(id, "Windows device worker has stopped");
+        }
+    }
+
+    fn publish_brightness(&mut self, value: u8) {
+        if self.observed_brightness.replace(value) != Some(value) {
+            send(json!({"event": "brightness", "data": {"brightness": value}}));
+        }
+    }
+
+    fn receive_devices(&mut self) {
+        while let Ok((id, action, result)) = self.device_replies.try_recv() {
+            self.pending_devices -= 1;
+            match result {
+                Ok(data) => {
+                    let is_brightness = action.changes_brightness();
+                    let payload = if is_brightness {
+                        json!({"brightness": data.brightness})
+                    } else {
+                        json!({"brightness": data.brightness, "volume": data.volume,
+                            "muted": data.muted, "wifi": data.wifi, "bluetooth": data.bluetooth})
+                    };
+                    if let Some(id) = id {
+                        success(id, payload);
+                    } else if is_brightness {
+                        if let Some(value) = data.brightness {
+                            self.publish_brightness(value);
+                        }
+                    } else {
+                        send(json!({"event": "devices", "data": payload}));
+                    }
+                }
+                Err(message) => error(id, message),
+            }
+        }
+        if self.quitting && self.pending_devices == 0 {
+            let quit_id = self.quit_id.take();
+            self.command(quit_id, Command::Quit);
+        }
+    }
+
+    fn quit(&mut self, id: Option<u64>) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        if self.smoke {
+            if let Some(id) = id {
+                success(id, Value::Null);
+            }
+            unsafe { PostQuitMessage(0) };
+        } else if self.pending_devices == 0 {
+            self.command(id, Command::Quit);
+        } else {
+            self.quit_id = id;
+        }
+    }
+
     fn system_state(&self) -> Value {
         let (source, battery) = power::supply().unwrap_or((255, None));
         let (plan, values, managed) = power::state();
@@ -87,7 +184,7 @@ impl Bridge {
             "profile": profile, "profile_values": values.map(PowerProfile::values),
             "access": self.access,
             "temperature": self.display.observed(self.display_temperature),
-            "conflict": self.target.then(|| firmware::conflict().ok().flatten()).flatten()})
+            "conflict": self.profile.and_then(|_| firmware::conflict().ok().flatten())})
     }
 
     fn power_changed(&mut self) {
@@ -143,6 +240,22 @@ impl Bridge {
             )
         {
             return Err(io::Error::other("Smoke-test session is read-only").into());
+        }
+        if self.quitting {
+            return Err(io::Error::other("OpenGCC is shutting down").into());
+        }
+        let action = match op {
+            "devices" => Some(DeviceAction::Read),
+            "brightness" => Some(DeviceAction::Brightness(percent()?)),
+            "volume" => Some(DeviceAction::Volume(percent()?)),
+            "mute" => Some(DeviceAction::Mute(boolean()?)),
+            "wifi" => Some(DeviceAction::Wifi(boolean()?)),
+            "bluetooth" => Some(DeviceAction::Bluetooth(boolean()?)),
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.device(Some(id), action);
+            return Ok(());
         }
         match op {
             "state" => {
@@ -203,12 +316,6 @@ impl Bridge {
             "probe" => Command::Probe,
             "hardwareAccess" => Command::HardwareAccess(boolean()?),
             "sample" => Command::Sample,
-            "devices" => Command::System(DeviceAction::Read),
-            "brightness" => Command::System(DeviceAction::Brightness(percent()?)),
-            "volume" => Command::System(DeviceAction::Volume(percent()?)),
-            "mute" => Command::System(DeviceAction::Mute(boolean()?)),
-            "wifi" => Command::System(DeviceAction::Wifi(boolean()?)),
-            "bluetooth" => Command::System(DeviceAction::Bluetooth(boolean()?)),
             "lighting" => Command::Lighting(None),
             "lightSet" => {
                 let (level, palette): (u8, Option<usize>) = serde_json::from_value(value.clone())?;
@@ -239,13 +346,8 @@ impl Bridge {
             "boost" => Command::Boost(boolean()?),
             "charge" => Command::Charge(percent()?),
             "quit" => {
-                self.quitting = true;
-                if self.smoke {
-                    success(id, Value::Null);
-                    unsafe { PostQuitMessage(0) };
-                    return Ok(());
-                }
-                Command::Quit
+                self.quit(Some(id));
+                return Ok(());
             }
             _ => return Err(invalid().into()),
         };
@@ -253,32 +355,51 @@ impl Bridge {
         Ok(())
     }
 
-    fn key(&mut self, key: Hotkey) {
-        if !self.target || self.smoke || self.quitting {
+    fn raw_key(&mut self, input: hotkeys::Input) {
+        let Some(profile) = self.profile else { return };
+        match input {
+            hotkeys::Input::Vendor(
+                key @ (Hotkey::BrightnessDown | Hotkey::BrightnessUp),
+                usage,
+            ) if profile.vendor_brightness(usage) => {
+                self.key(key, hotkeys::Source::Hid);
+            }
+            hotkeys::Input::Vendor(Hotkey::BrightnessDown | Hotkey::BrightnessUp, _) => {}
+            hotkeys::Input::Vendor(Hotkey::Wifi, _) => self.wifi_key.input(self.window, true),
+            hotkeys::Input::Native(Hotkey::Wifi) => self.wifi_key.input(self.window, false),
+            hotkeys::Input::Vendor(key, _) => self.key(key, hotkeys::Source::Hid),
+            hotkeys::Input::Native(_) => {}
+        }
+    }
+
+    fn key(&mut self, key: Hotkey, source: hotkeys::Source) {
+        if self.profile.is_none() || self.smoke || self.quitting {
             return;
         }
         let now = Instant::now();
-        if self.keys[key as usize]
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(300))
-        {
-            return;
-        }
-        self.keys[key as usize] = Some(now);
         match key {
-            Hotkey::Wifi | Hotkey::BrightnessDown | Hotkey::BrightnessUp
-                if firmware::conflict().is_ok_and(|process| process.is_none()) =>
-            {
-                let action = if key == Hotkey::Wifi {
-                    DeviceAction::ToggleWifi
-                } else {
-                    DeviceAction::BrightnessStep(key == Hotkey::BrightnessUp)
-                };
-                self.command(None, Command::System(action));
+            Hotkey::Fan if !self.fan_keys.first(source, now) => return,
+            Hotkey::KeyboardLight if !self.lighting_keys.first(source, now) => return,
+            _ => {}
+        }
+        match key {
+            Hotkey::Wifi | Hotkey::BrightnessDown | Hotkey::BrightnessUp => {
+                if firmware::conflict().is_ok_and(|process| process.is_none()) {
+                    let action = match key {
+                        Hotkey::Wifi => DeviceAction::ToggleWifi,
+                        _ => DeviceAction::BrightnessStep(key == Hotkey::BrightnessUp),
+                    };
+                    self.device(None, action);
+                }
             }
             Hotkey::Fan | Hotkey::Display
                 if self.writable
                     && self.access
-                    && firmware::conflict().is_ok_and(|process| process.is_none()) =>
+                    && (if key == Hotkey::Fan {
+                        self.capabilities.cooling
+                    } else {
+                        self.capabilities.panel_off
+                    }) =>
             {
                 self.command(
                     None,
@@ -289,6 +410,7 @@ impl Bridge {
                     },
                 );
             }
+            Hotkey::Touchpad | Hotkey::Fan | Hotkey::Display => {}
             _ => send(json!({"event": "hotkey", "data": format!("{key:?}")})),
         }
     }
@@ -297,11 +419,12 @@ impl Bridge {
         while let Ok(reply) = self.replies.try_recv() {
             let id = self.pending.pop_front().flatten();
             let (event, data) = match reply {
-                Reply::Machine { label, target, connected, writable, access, reason } => {
-                    self.target = target;
+                Reply::Machine { label, profile, capabilities, nvidia, connected, writable, access, reason } => {
+                    self.profile = profile;
+                    self.capabilities = capabilities;
                     if !self.smoke {
                         unsafe {
-                            if target && reason.as_deref().is_some_and(|s| s.starts_with("OpenGCC hardware service:")) {
+                            if profile.is_some() && reason.as_deref().is_some_and(|s| s.starts_with("OpenGCC hardware service:")) {
                                 SetTimer(self.window, SERVICE_TIMER, 8000, None);
                             } else { KillTimer(self.window, SERVICE_TIMER); }
                         }
@@ -309,10 +432,10 @@ impl Bridge {
                     self.connected = connected;
                     self.writable = writable;
                     self.access = access;
-                    if self.draft.is_none() && target {
+                    if self.draft.is_none() && profile.is_some() {
                         self.draft = firmware::oem_cached_curve();
                     }
-                    if target && !self.smoke && let Err(err) = hotkeys::register(self.window) {
+                    if profile.is_some() && !self.smoke && let Err(err) = hotkeys::register(self.window) {
                         error(None, err);
                     }
                     if connected && !self.recovered {
@@ -323,8 +446,8 @@ impl Bridge {
                             self.command(None, Command::RestoreLighting);
                         }
                     }
-                    self.machine = json!({"label": label, "target": target, "connected": connected,
-                        "writable": writable, "reason": reason});
+                    self.machine = json!({"label": label, "firmware_profile": profile, "capabilities": capabilities,
+                        "nvidia": nvidia, "connected": connected, "writable": writable, "reason": reason});
                     ("machine", self.machine.clone())
                 }
                 Reply::Telemetry(t) => ("telemetry", json!({
@@ -332,8 +455,6 @@ impl Bridge {
                     "duty2": t.duty2, "mode": t.mode.map(|mode| format!("{mode:?}")),
                     "boost": t.boost, "charge": t.charge, "memory": t.memory, "cpu_load": t.cpu_load
                 })),
-                Reply::System(d) => ("devices", json!({"brightness": d.brightness, "volume": d.volume,
-                    "muted": d.muted, "wifi": d.wifi, "bluetooth": d.bluetooth})),
                 Reply::Lighting(l) => ("lighting", json!(l.map(|l| json!({"brightness": l.brightness,
                     "rgb": l.rgb, "palette": l.palette})))),
                 Reply::Disks(disks) => ("disks", json!(disks.into_iter().map(|d| {
@@ -404,13 +525,8 @@ unsafe extern "system" fn window_proc(
                 while let Ok(request) = bridge.input.try_recv() {
                     bridge.request(request);
                 }
-                if wparam != 0 && !bridge.quitting {
-                    if bridge.smoke {
-                        unsafe { PostQuitMessage(0) };
-                    } else {
-                        bridge.quitting = true;
-                        bridge.command(None, Command::Quit);
-                    }
+                if wparam != 0 {
+                    bridge.quit(None);
                 }
                 return 0;
             }
@@ -418,14 +534,13 @@ unsafe extern "system" fn window_proc(
                 bridge.receive();
                 return 0;
             }
+            WM_DEVICES => {
+                bridge.receive_devices();
+                return 0;
+            }
             WM_INPUT => {
-                if bridge.target
-                    && !bridge.smoke
-                    && !bridge.quitting
-                    && let Some(input) = hotkeys::raw(lparam)
-                    && let Some(key) = bridge.device_keys.input(window, input)
-                {
-                    bridge.key(key);
+                if bridge.profile.is_some() && !bridge.smoke && !bridge.quitting {
+                    hotkeys::raw(lparam, |input| bridge.raw_key(input));
                 }
             }
             super::WM_SERVICE_LOST if !bridge.smoke && !bridge.quitting => {
@@ -443,16 +558,17 @@ unsafe extern "system" fn window_proc(
                 }
                 return 0;
             }
-            WM_TIMER => {
-                if let Some(key) = bridge.device_keys.timeout(window, wparam) {
-                    bridge.key(key);
+            WM_TIMER if wparam == hotkeys::WIFI_TIMER => {
+                for _ in 0..bridge.wifi_key.timeout(window) {
+                    bridge.key(Hotkey::Wifi, hotkeys::Source::Hid);
                 }
+                return 0;
             }
             WM_ACPI_KEY => {
                 match wparam {
-                    204 => bridge.key(Hotkey::Fan),
+                    204 => bridge.key(Hotkey::Fan, hotkeys::Source::Acpi),
                     202 => send(json!({"event": "touchpad", "data": lparam != 0})),
-                    246 => bridge.key(Hotkey::KeyboardLight),
+                    246 => bridge.key(Hotkey::KeyboardLight, hotkeys::Source::Acpi),
                     _ => {}
                 }
                 return 0;
@@ -461,9 +577,7 @@ unsafe extern "system" fn window_proc(
                 if wparam as u32 == PBT_POWERSETTINGCHANGE
                     && let Some(value) = unsafe { hotkeys::changed_brightness(lparam) }
                 {
-                    if let Some(key) = bridge.device_keys.brightness(window, value) {
-                        send(json!({"event": "hotkey", "data": format!("{key:?}")}));
-                    }
+                    bridge.publish_brightness(value);
                     return 1;
                 }
                 match wparam as u32 {
@@ -548,6 +662,9 @@ pub fn run() {
         }
         let (sender, input) = mpsc::channel();
         let (commands, replies) = firmware::launch(window, smoke);
+        let (device_output, device_replies) = mpsc::channel();
+        let device_commands = device_worker(window, device_output.clone());
+        let brightness_commands = device_worker(window, device_output);
         let mut bridge = Bridge {
             window,
             input,
@@ -556,9 +673,17 @@ pub fn run() {
             pending: VecDeque::from([None]),
             display: display::Display::default(),
             events: Vec::new(),
-            keys: [None; 8],
-            device_keys: hotkeys::DeviceKeys::default(),
-            target: false,
+            fan_keys: hotkeys::PairedEvents::default(),
+            lighting_keys: hotkeys::PairedEvents::default(),
+            wifi_key: hotkeys::WifiKey::default(),
+            device_commands,
+            brightness_commands,
+            device_replies,
+            pending_devices: 0,
+            observed_brightness: None,
+            quit_id: None,
+            profile: None,
+            capabilities: firmware::FirmwareCapabilities::default(),
             connected: false,
             writable: false,
             access: false,

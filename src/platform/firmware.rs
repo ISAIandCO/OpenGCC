@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HWND, INVALID_HANDLE_VALUE,
 };
@@ -12,14 +12,18 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use wmi::{IWbemClassWrapper, Variant, WMIConnection};
 
-use super::devices::{self, DeviceAction, Devices, Disk};
+use super::devices::{self, Disk};
 use super::{WM_WORK, lighting, power, settings};
 use crate::model::{
-    Curve, FanPoint, MAX_DUTY, POINTS, can_activate_curve, curve_len, safe_curve, supported_model,
+    Curve, FanPoint, FirmwareProfile, MAX_DUTY, POINTS, can_activate_curve, curve_len, safe_curve,
 };
 
-const GET: &str = "OpenGCC_SE4_Get";
-const SET: &str = "OpenGCC_SE4_Set";
+const COOLING_METHODS: &[&str] = &[
+    "SetFixedFanStatus",
+    "SetStepFanStatus",
+    "SetAutoFanStatus",
+    "SetNvThermalTarget",
+];
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -28,6 +32,14 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Machine {
     manufacturer: String,
     model: String,
+    #[serde(default, rename = "SystemSKUNumber")]
+    sku: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VideoController {
+    #[serde(rename = "PNPDeviceID")]
+    device_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct Bios {
@@ -45,17 +57,28 @@ struct Identity {
     machine: Machine,
     bios: String,
     cpu: String,
+    nvidia: bool,
 }
 
 impl Identity {
-    fn target(&self) -> bool {
-        supported_model(
+    fn profile(&self) -> Option<FirmwareProfile> {
+        FirmwareProfile::detect(
             &self.machine.manufacturer,
             &self.machine.model,
+            self.machine.sku.as_deref().unwrap_or_default(),
             &self.bios,
             &self.cpu,
         )
     }
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct FirmwareCapabilities {
+    pub cooling: bool,
+    pub curve: bool,
+    pub charge: bool,
+    pub boost: bool,
+    pub panel_off: bool,
 }
 
 struct Binding {
@@ -300,10 +323,11 @@ struct Firmware {
 }
 
 impl Firmware {
-    fn connect() -> Result<Self> {
+    fn connect(profile: FirmwareProfile) -> Result<Self> {
         let wmi = WMIConnection::with_namespace_path("ROOT\\WMI")?;
-        let get = Binding::new(&wmi, GET)?;
-        let set = Binding::new(&wmi, SET);
+        let (get_class, set_class, _) = profile.wmi_classes();
+        let get = Binding::new(&wmi, get_class)?;
+        let set = Binding::new(&wmi, set_class);
         let write_error = set.as_ref().err().map(ToString::to_string);
         Ok(Self {
             wmi,
@@ -311,6 +335,23 @@ impl Firmware {
             set: set.ok(),
             write_error,
         })
+    }
+
+    fn capabilities(&self) -> FirmwareCapabilities {
+        let Ok(writer) = self.writer() else {
+            return FirmwareCapabilities::default();
+        };
+        let cooling = writer.needs(COOLING_METHODS).is_ok() && self.fan_state().is_ok();
+        FirmwareCapabilities {
+            cooling,
+            curve: cooling
+                && writer.needs(&["SetFanIndexValue"]).is_ok()
+                && self.get.needs(&["GetFanIndexValue"]).is_ok(),
+            charge: writer.needs(&["SetChargePolicy", "SetChargeStop"]).is_ok()
+                && self.charge_limit_value().is_some(),
+            boost: writer.needs(&["SetDynamicBoostStatus"]).is_ok() && self.boost_enabled().is_ok(),
+            panel_off: writer.needs(&["SetBrightnessOff"]).is_ok(),
+        }
     }
 
     fn read(&self, method: &str) -> Result<u16> {
@@ -441,12 +482,7 @@ impl Firmware {
 
     fn change_fan(&self, request: FanRequest) -> Result<Mode> {
         self.authorize()?;
-        self.writer()?.needs(&[
-            "SetFixedFanStatus",
-            "SetStepFanStatus",
-            "SetAutoFanStatus",
-            "SetNvThermalTarget",
-        ])?;
+        self.writer()?.needs(COOLING_METHODS)?;
         let old = self.fan_state()?.mode();
         let (mode, curve) = request.resolve(old, || self.read_curve())?;
         if mode == Mode::Maximum {
@@ -482,7 +518,7 @@ impl Firmware {
                     .into());
                 }
                 self.set_flags(Mode::Normal)?;
-                self.write_curve(existing, proposed)?;
+                self.write_curve(existing, proposed, true)?;
                 if !matches!(power::supply(), Some((1, _))) {
                     return Err(io::Error::other(
                         "AC power was removed while updating the fan curve",
@@ -501,7 +537,7 @@ impl Firmware {
             let recovery = (|| {
                 self.restore_normal()?;
                 if let Some(previous) = previous_table {
-                    self.write_curve(self.read_curve()?, previous)?;
+                    self.write_curve(self.read_curve()?, previous, false)?;
                 }
                 settings::write_num("FanRestorePending", 0)?;
                 Ok::<_, Box<dyn std::error::Error>>(())
@@ -514,38 +550,62 @@ impl Firmware {
         Ok(mode)
     }
 
+    fn read_curve_point(&self, index: usize) -> Result<FanPoint> {
+        let output = self
+            .get
+            .call(
+                &self.wmi,
+                "GetFanIndexValue",
+                &[("Index", Variant::UI1(index as u8))],
+            )?
+            .ok_or_else(|| io::Error::other("Missing ACPI fan curve"))?;
+        Ok(FanPoint {
+            temperature: number(output.get_property("Temperture")?)?.try_into()?,
+            duty: number(output.get_property("Value")?)?.try_into()?,
+        })
+    }
+
     fn read_curve(&self) -> Result<Curve> {
         let mut table = Curve::default();
         for (index, point) in table.iter_mut().enumerate() {
-            let output = self
-                .get
-                .call(
-                    &self.wmi,
-                    "GetFanIndexValue",
-                    &[("Index", Variant::UI1(index as u8))],
-                )?
-                .ok_or_else(|| io::Error::other("Missing ACPI fan curve"))?;
-            point.temperature = number(output.get_property("Temperture")?)?.try_into()?;
-            point.duty = number(output.get_property("Value")?)?.try_into()?;
+            *point = self.read_curve_point(index)?;
         }
         Ok(table)
     }
 
-    fn write_curve(&self, before: Curve, after: Curve) -> Result<()> {
+    fn write_curve(&self, before: Curve, after: Curve, require_ac: bool) -> Result<()> {
         for (index, (old, new)) in before.iter().zip(after).enumerate() {
-            if *old != new {
-                self.check_for_conflicts()?;
-                self.writer()?.call(
-                    &self.wmi,
-                    "SetFanIndexValue",
-                    &[
-                        ("Index", Variant::UI1(index as u8)),
-                        ("Temperture", Variant::UI1(new.temperature)),
-                        ("Value", Variant::UI1(new.duty)),
-                    ],
-                )?;
-                // The OEM writer lets the EC settle after each slot update.
-                thread::sleep(Duration::from_millis(900));
+            if *old == new {
+                continue;
+            }
+            self.check_for_conflicts()?;
+            if require_ac && !matches!(power::supply(), Some((1, _))) {
+                return Err(
+                    io::Error::other("AC power was removed while updating the fan curve").into(),
+                );
+            }
+            self.writer()?.call(
+                &self.wmi,
+                "SetFanIndexValue",
+                &[
+                    ("Index", Variant::UI1(index as u8)),
+                    ("Temperture", Variant::UI1(new.temperature)),
+                    ("Value", Variant::UI1(new.duty)),
+                ],
+            )?;
+            // FB0F reads the selected EC slot after its own 100 ms settling interval.
+            // Wait for that slot to read back before writing the next one.
+            let deadline = Instant::now() + Duration::from_millis(900);
+            loop {
+                if self.read_curve_point(index)? == new {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other(format!(
+                        "Firmware did not confirm fan slot {index}"
+                    ))
+                    .into());
+                }
             }
         }
         if self.read_curve()? != after {
@@ -712,8 +772,6 @@ pub enum Command {
     Probe,
     Sample,
     #[serde(skip)]
-    System(DeviceAction),
-    #[serde(skip)]
     Lighting(Option<(u8, Option<usize>)>),
     #[serde(skip)]
     RestoreLighting,
@@ -737,15 +795,15 @@ pub enum Command {
 pub enum Reply {
     Machine {
         label: String,
-        target: bool,
+        profile: Option<FirmwareProfile>,
+        capabilities: FirmwareCapabilities,
+        nvidia: bool,
         connected: bool,
         writable: bool,
         access: bool,
         reason: Option<String>,
     },
     Telemetry(Telemetry),
-    #[serde(skip)]
-    System(Devices),
     #[serde(skip)]
     Lighting(Option<lighting::Lighting>),
     #[serde(skip)]
@@ -765,8 +823,19 @@ fn machine() -> Result<Identity> {
     let [machine] = records
         .try_into()
         .map_err(|_| io::Error::other("Missing system model"))?;
-    let bios: Vec<Bios> = wmi.raw_query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")?;
-    let cpu: Vec<Processor> = wmi.raw_query("SELECT Name FROM Win32_Processor")?;
+    let bios: Vec<Bios> = wmi
+        .raw_query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")
+        .unwrap_or_default();
+    let cpu: Vec<Processor> = wmi
+        .raw_query("SELECT Name FROM Win32_Processor")
+        .unwrap_or_default();
+    let video: Vec<VideoController> = wmi
+        .raw_query("SELECT PNPDeviceID FROM Win32_VideoController")
+        .unwrap_or_default();
+    let nvidia = video
+        .iter()
+        .filter_map(|controller| controller.device_id.as_deref())
+        .any(|id| id.to_ascii_uppercase().starts_with(r"PCI\VEN_10DE&"));
     Ok(Identity {
         machine,
         bios: bios
@@ -775,6 +844,7 @@ fn machine() -> Result<Identity> {
             .map(|b| b.version)
             .unwrap_or_default(),
         cpu: cpu.into_iter().next().map(|p| p.name).unwrap_or_default(),
+        nvidia,
     })
 }
 
@@ -808,7 +878,7 @@ impl Command {
     fn can_use_helper(&self) -> bool {
         !matches!(
             self,
-            Self::System(_) | Self::Lighting(_) | Self::RestoreLighting | Self::Disks
+            Self::Lighting(_) | Self::RestoreLighting | Self::Disks
         )
     }
 }
@@ -859,7 +929,7 @@ fn remember_remote(command: &Command, reply: &Reply) -> io::Result<()> {
 #[derive(Default)]
 pub struct Worker {
     firmware: Option<Firmware>,
-    target: bool,
+    profile: Option<FirmwareProfile>,
     selected_cooling: SelectedCooling,
 }
 
@@ -868,7 +938,7 @@ impl Worker {
         let result = handle(
             command,
             &mut self.firmware,
-            &mut self.target,
+            &mut self.profile,
             &mut self.selected_cooling,
         );
         result.unwrap_or_else(|error| Reply::Error(error.to_string()))
@@ -965,8 +1035,8 @@ pub fn launch(window: HWND, smoke: bool) -> (Sender<Command>, Receiver<Reply>) {
                     _ => Reply::Error("OpenGCC hardware service is unavailable".into()),
                 }
             };
-            if let Reply::Machine { target, .. } = &reply {
-                local.target = *target;
+            if let Reply::Machine { profile, .. } = &reply {
+                local.profile = *profile;
             }
             if let Reply::Telemetry(telemetry) = &mut reply {
                 telemetry.cpu_load = cpu_times().and_then(|now| {
@@ -992,15 +1062,15 @@ pub fn launch(window: HWND, smoke: bool) -> (Sender<Command>, Receiver<Reply>) {
 fn handle(
     command: Command,
     firmware: &mut Option<Firmware>,
-    target: &mut bool,
+    profile: &mut Option<FirmwareProfile>,
     selected_cooling: &mut SelectedCooling,
 ) -> Result<Reply> {
     if matches!(command, Command::Probe) {
         let identity = machine()?;
-        *target = identity.target();
+        *profile = identity.profile();
         let mut reason = None;
-        *firmware = if *target {
-            match Firmware::connect() {
+        *firmware = if let Some(selected) = *profile {
+            match Firmware::connect(selected) {
                 Ok(found) => {
                     reason = found.write_error.clone();
                     Some(found)
@@ -1015,7 +1085,12 @@ fn handle(
         };
         return Ok(Reply::Machine {
             label: format!("{} · BIOS {}", identity.machine.model.trim(), identity.bios),
-            target: *target,
+            profile: *profile,
+            capabilities: firmware
+                .as_ref()
+                .map(Firmware::capabilities)
+                .unwrap_or_default(),
+            nvidia: identity.nvidia,
             connected: firmware.is_some(),
             writable: firmware.as_ref().is_some_and(|f| f.set.is_some()),
             access: settings::read_num("HardwareControl") == Some(1),
@@ -1092,11 +1167,10 @@ fn handle(
                     .unwrap_or_default(),
             ));
         }
-        Command::System(action) => return Ok(Reply::System(devices::controls(action)?)),
         Command::Disks => return Ok(Reply::Disks(devices::disks()?)),
         Command::Lighting(change) => {
-            if !*target {
-                return Ok(Reply::Lighting(None));
+            if change.is_some() && profile.is_none() {
+                return Err(io::Error::other("No verified OpenGCC keyboard write profile").into());
             }
             if let Some(name) = conflict()? {
                 return Err(io::Error::other(format!(
@@ -1122,7 +1196,7 @@ fn handle(
             return Ok(Reply::Lighting(current));
         }
         Command::RestoreLighting => {
-            if *target
+            if profile.is_some()
                 && settings::read_num("HardwareControl") == Some(1)
                 && conflict()?.is_none()
                 && let Some([level, palette]) = settings::read_bytes("KeyboardLighting")
@@ -1188,7 +1262,6 @@ fn handle(
         | Command::ApplyPreferences(_)
         | Command::Probe
         | Command::Sample
-        | Command::System(_)
         | Command::Disks
         | Command::RestoreLighting
         | Command::Lighting(_) => unreachable!(),

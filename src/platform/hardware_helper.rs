@@ -469,15 +469,15 @@ fn conversation(pipe: &File, interrupt: &OwnedHandle, worker: &mut Worker) -> io
         let done = matches!(command, Command::Quit);
         let reply = worker.run(command);
         if let Reply::Machine {
-            connected, target, ..
+            connected, profile, ..
         } = &reply
         {
             // Join the previous WMI subscription before sharing this pipe with another session.
             drop(events.take());
-            if *connected && *target {
+            if let (true, Some(profile)) = (*connected, *profile) {
                 let output = pipe.try_clone()?;
                 let wake = interrupt.try_clone()?;
-                events = Some(hotkeys::subscribe(move |code, state| {
+                events = Some(hotkeys::subscribe(profile, move |code, state| {
                     session(&output)
                         .and_then(|_| deliver(&output, &wake, Packet::Key(code, state)))
                         .is_ok()
@@ -641,7 +641,7 @@ mod tests {
         assert!(matches!(
             client.call(&Command::Probe).unwrap(),
             Reply::Machine {
-                target: true,
+                profile: Some(crate::model::FirmwareProfile::Se4Fb0f),
                 connected: true,
                 writable: true,
                 ..

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::ptr::null_mut;
 use std::thread;
@@ -14,7 +15,7 @@ use windows_sys::Win32::UI::Input::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use windows_sys::core::GUID;
 
-use crate::model::{Hotkey, hid_action};
+use crate::model::{FirmwareProfile, Hotkey, hid_action};
 
 const USAGES: [(u16, u16); 5] = [
     (0xff00, 0xff00),
@@ -24,8 +25,7 @@ const USAGES: [(u16, u16); 5] = [
     (1, 0x0c),
 ];
 
-const DEVICE_KEYS: [Hotkey; 3] = [Hotkey::Wifi, Hotkey::BrightnessDown, Hotkey::BrightnessUp];
-const FIRST_TIMER: usize = 100;
+pub const WIFI_TIMER: usize = 100;
 const NATIVE_WAIT: Duration = Duration::from_millis(150);
 pub const BRIGHTNESS_CHANGED: GUID = GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
 
@@ -51,82 +51,90 @@ pub unsafe fn changed_brightness(data: LPARAM) -> Option<u8> {
 
 #[derive(Clone, Copy)]
 pub enum Input {
-    Vendor(Hotkey),
+    Vendor(Hotkey, (u16, u16)),
     Native(Hotkey),
 }
 
-#[derive(Clone, Copy)]
-enum Companion {
-    Vendor(Instant),
-    Native(Instant),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Hid,
+    Acpi,
 }
 
-impl Companion {
-    fn should_schedule(current: Option<Self>, now: Instant) -> bool {
-        match current {
-            Some(Self::Vendor(_)) => false,
-            Some(Self::Native(prior)) => now.duration_since(prior) >= NATIVE_WAIT,
-            None => true,
+#[derive(Default)]
+pub struct PairedEvents(VecDeque<(Source, Instant)>);
+
+impl PairedEvents {
+    pub fn first(&mut self, source: Source, now: Instant) -> bool {
+        const WINDOW: Duration = Duration::from_millis(300);
+        self.0.retain(|&(_, at)| now.duration_since(at) < WINDOW);
+        if let Some(match_index) = self.0.iter().position(|&(origin, _)| origin != source) {
+            self.0.remove(match_index);
+            false
+        } else {
+            self.0.push_back((source, now));
+            true
         }
     }
 }
 
 #[derive(Default)]
-pub struct DeviceKeys {
-    observed: [Option<Companion>; DEVICE_KEYS.len()],
-    brightness: Option<u8>,
+pub struct WifiKey {
+    vendor: VecDeque<Instant>,
+    native: VecDeque<Instant>,
 }
 
-impl DeviceKeys {
-    pub fn input(&mut self, window: HWND, input: Input) -> Option<Hotkey> {
-        let key = match input {
-            Input::Vendor(key) | Input::Native(key) => key,
-        };
-        let Some(index) = DEVICE_KEYS.iter().position(|&candidate| candidate == key) else {
-            return Some(key);
-        };
+impl WifiKey {
+    fn observe(&mut self, vendor: bool, now: Instant) {
+        self.native
+            .retain(|&at| now.duration_since(at) < NATIVE_WAIT);
+        if vendor {
+            if self.native.pop_front().is_none() {
+                self.vendor.push_back(now);
+            }
+        } else if let Some(index) = self
+            .vendor
+            .iter()
+            .position(|&at| now.duration_since(at) < NATIVE_WAIT)
+        {
+            self.vendor.remove(index);
+        } else {
+            self.native.push_back(now);
+        }
+    }
+
+    fn expire(&mut self, now: Instant) -> usize {
+        let count = self
+            .vendor
+            .iter()
+            .take_while(|&&at| now.duration_since(at) >= NATIVE_WAIT)
+            .count();
+        self.vendor.drain(..count);
+        count
+    }
+
+    pub fn input(&mut self, window: HWND, vendor: bool) {
         let now = Instant::now();
-        let timer = FIRST_TIMER + index;
-        match input {
-            Input::Native(_) => {
-                if matches!(self.observed[index], Some(Companion::Vendor(_))) {
-                    unsafe { KillTimer(window, timer) };
-                }
-                self.observed[index] = Some(Companion::Native(now));
-            }
-            Input::Vendor(_) if Companion::should_schedule(self.observed[index], now) => {
-                // Give a standard Windows report from the same press time to arrive.
-                if unsafe { SetTimer(window, timer, NATIVE_WAIT.as_millis() as u32, None) } != 0 {
-                    self.observed[index] = Some(Companion::Vendor(now));
-                }
-            }
-            Input::Vendor(_) => {}
-        }
-        None
+        self.observe(vendor, now);
+        self.arm(window, now);
     }
 
-    pub fn brightness(&mut self, window: HWND, value: u8) -> Option<Hotkey> {
-        let key = match value.cmp(&self.brightness.replace(value)?) {
-            std::cmp::Ordering::Greater => Hotkey::BrightnessUp,
-            std::cmp::Ordering::Less => Hotkey::BrightnessDown,
-            std::cmp::Ordering::Equal => return None,
-        };
-        let _ = self.input(window, Input::Native(key));
-        Some(key)
+    pub fn timeout(&mut self, window: HWND) -> usize {
+        let now = Instant::now();
+        let count = self.expire(now);
+        self.arm(window, now);
+        count
     }
 
-    pub fn timeout(&mut self, window: HWND, timer: usize) -> Option<Hotkey> {
-        let index = timer.checked_sub(FIRST_TIMER)?;
-        let slot = self.observed.get_mut(index)?;
-        let Some(Companion::Vendor(at)) = *slot else {
-            return None;
-        };
-        if at.elapsed() < NATIVE_WAIT {
-            return None;
+    fn arm(&self, window: HWND, now: Instant) {
+        unsafe {
+            if let Some(at) = self.vendor.front() {
+                let remaining = NATIVE_WAIT.saturating_sub(now.duration_since(*at));
+                SetTimer(window, WIFI_TIMER, remaining.as_millis() as u32 + 1, None);
+            } else {
+                KillTimer(window, WIFI_TIMER);
+            }
         }
-        *slot = None;
-        unsafe { KillTimer(window, timer) };
-        Some(DEVICE_KEYS[index])
     }
 }
 
@@ -150,7 +158,11 @@ pub fn register(window: HWND) -> io::Result<()> {
     Ok(())
 }
 
-pub fn raw(input: LPARAM) -> Option<Input> {
+pub fn raw(input: LPARAM, emit: impl FnMut(Input)) {
+    let _ = decode_raw(input, emit);
+}
+
+fn decode_raw(input: LPARAM, mut emit: impl FnMut(Input)) -> Option<()> {
     let header_size = size_of::<RAWINPUTHEADER>();
     let mut length = 0u32;
     let input = input as HRAWINPUT;
@@ -221,23 +233,19 @@ pub fn raw(input: LPARAM) -> Option<Input> {
     let end = 8usize.checked_add(size.checked_mul(count)?)?;
     let reports = payload.get(8..end)?;
     let usage = (hid.usUsagePage, hid.usUsage);
-    if matches!(usage, (0x0c, 1) | (1, 0x0c)) {
-        return reports
-            .chunks_exact(size)
-            .find_map(|report| native_action(header.hDevice, usage.0, report))
-            .map(Input::Native);
+    for report in reports.chunks_exact(size) {
+        if matches!(usage, (0x0c, 1) | (1, 0x0c)) {
+            if let Some(key) = native_action(header.hDevice, usage.0, report) {
+                emit(Input::Native(key));
+            }
+        } else if size >= 4
+            && report[4..].iter().all(|&b| b == 0)
+            && let Some(key) = hid_action(&report[..4])
+        {
+            emit(Input::Vendor(key, usage));
+        }
     }
-    if size < 4 {
-        return None;
-    }
-    reports.chunks_exact(size).find_map(|report| {
-        report[4..]
-            .iter()
-            .all(|&b| b == 0)
-            .then(|| hid_action(&report[..4]))
-            .flatten()
-            .map(Input::Vendor)
-    })
+    Some(())
 }
 
 fn native_action(device: HANDLE, page: u16, report: &[u8]) -> Option<Hotkey> {
@@ -292,21 +300,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defer_vendor_only_if_native_report_has_not_arrived() {
+    fn pairs_only_companion_events_and_preserves_same_source_repeats() {
         let now = Instant::now();
-        assert!(Companion::should_schedule(None, now));
-        assert!(!Companion::should_schedule(
-            Some(Companion::Vendor(now)),
-            now
-        ));
-        assert!(!Companion::should_schedule(
-            Some(Companion::Native(now)),
-            now
-        ));
-        assert!(Companion::should_schedule(
-            Some(Companion::Native(now)),
-            now + NATIVE_WAIT,
-        ));
+        let mut events = PairedEvents::default();
+        assert!(events.first(Source::Hid, now));
+        assert!(events.first(Source::Hid, now + Duration::from_millis(30)));
+        assert!(!events.first(Source::Acpi, now + Duration::from_millis(40)));
+        assert!(!events.first(Source::Acpi, now + Duration::from_millis(50)));
+        assert!(events.first(Source::Acpi, now + Duration::from_millis(60)));
+        assert!(!events.first(Source::Hid, now + Duration::from_millis(70)));
+        assert!(events.first(Source::Hid, now + Duration::from_millis(80)));
+        assert!(events.first(Source::Acpi, now + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn wifi_matches_one_native_event_and_preserves_unmatched_presses() {
+        let now = Instant::now();
+        let mut keys = WifiKey::default();
+        keys.observe(false, now);
+        keys.observe(true, now + Duration::from_millis(1));
+        keys.observe(true, now + Duration::from_millis(10));
+        keys.observe(true, now + Duration::from_millis(20));
+        keys.observe(true, now + Duration::from_millis(30));
+        keys.observe(false, now + Duration::from_millis(40));
+        assert_eq!(keys.expire(now + Duration::from_millis(175)), 1);
+        assert_eq!(keys.expire(now + Duration::from_millis(190)), 1);
     }
 }
 
@@ -330,14 +348,18 @@ impl Drop for Subscription {
     }
 }
 
-pub fn subscribe(emit: impl Fn(u8, u8) -> bool + Send + 'static) -> Subscription {
+pub fn subscribe(
+    profile: FirmwareProfile,
+    emit: impl Fn(u8, u8) -> bool + Send + 'static,
+) -> Subscription {
     let (stop, closed) = oneshot::channel();
     let thread = thread::spawn(move || {
         block_on(async {
             let Ok(wmi) = wmi::WMIConnection::with_namespace_path("ROOT\\WMI") else {
                 return;
             };
-            let Ok(events) = wmi.async_raw_notification::<Event>("SELECT * FROM OpenGCC_SE4_Event")
+            let (_, _, class) = profile.wmi_classes();
+            let Ok(events) = wmi.async_raw_notification::<Event>(format!("SELECT * FROM {class}"))
             else {
                 return;
             };

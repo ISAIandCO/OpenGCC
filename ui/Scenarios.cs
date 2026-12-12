@@ -94,8 +94,10 @@ internal sealed partial class MainWindow
         bool requiresNetworkPower = scenario.RequiresAc && system.Number("source") != 1;
         if (!requiresNetworkPower && CanWrite)
         {
-            await Apply(T("Cooling", "Охлаждение"), "fan", scenario.Fan);
-            await Apply("NVIDIA Dynamic Boost", "boost", scenario.Nvidia);
+            if (FirmwareSupports("cooling") && (scenario.Fan != "Curve" || FirmwareSupports("curve")))
+                await Apply(T("Cooling", "Охлаждение"), "fan", scenario.Fan);
+            if (FirmwareSupports("boost"))
+                await Apply("NVIDIA Dynamic Boost", "boost", scenario.Nvidia);
             try
             {
                 SetLighting(await backend.CallAsync("lighting"));

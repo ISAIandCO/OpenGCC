@@ -149,12 +149,12 @@ internal sealed partial class MainWindow
         var charge = Choices(T("Charge limit", "Предел заряда"), ["60%", "80%", "100%"]);
         var setCharge = FollowSelection(charge);
         var chargeNow = Text();
-        availability.Add((charge, () => CanWrite && telemetry.Number("charge") is not null));
+        availability.Add((charge, () => CanWrite && FirmwareSupports("charge") && telemetry.Number("charge") is not null));
         power.Children.Add(charge);
         power.Children.Add(chargeNow);
         power.Children.Add(ActionButton(T("Apply limit", "Применить предел"), () =>
             RunAsync("charge", 60 + 20 * charge.SelectedIndex, sampleAfter: true),
-            () => CanWrite && telemetry.Number("charge") is not null && charge.SelectedIndex >= 0));
+            () => CanWrite && FirmwareSupports("charge") && telemetry.Number("charge") is not null && charge.SelectedIndex >= 0));
         charge.SelectionChanged += (_, _) => UpdateControls();
 
         var screen = Card(T("Display and graphics", "Дисплей и графика"));
@@ -188,13 +188,13 @@ internal sealed partial class MainWindow
         boost.Items.Add(new ComboBoxItem { Content = T("Off", "Выкл.") });
         var setBoost = FollowSelection(boost, scenarioSetting: true);
         var boostNow = Text();
-        availability.Add((boost, () => CanWrite && telemetry.Flag("boost") is not null));
+        availability.Add((boost, () => CanWrite && FirmwareSupports("boost") && telemetry.Flag("boost") is not null));
         screen.Children.Add(boost);
         screen.Children.Add(Text(T("GIGABYTE AI GPU Boost is managed by GCC profiles.", "Режимом GIGABYTE AI GPU Boost управляют профили GCC.")));
         screen.Children.Add(boostNow);
         screen.Children.Add(ActionButton(T("Apply boost setting", "Применить режим ускорения"),
             () => RunAsync("boost", boost.SelectedIndex == 1, sampleAfter: true),
-            () => CanWrite && telemetry.Flag("boost") is not null && boost.SelectedIndex is 1 or 2));
+            () => CanWrite && FirmwareSupports("boost") && telemetry.Flag("boost") is not null && boost.SelectedIndex is 1 or 2));
         boost.SelectionChanged += (_, _) => UpdateControls();
         screen.Children.Add(ActionButton(T("Windows graphics settings", "Настройки графики Windows"), () => OpenSettingsAsync("ms-settings:display-advancedgraphics")));
         var nvidiaPanel = ActionButton(T("NVIDIA Control Panel", "Панель управления NVIDIA"), () => OpenSettingsAsync(
@@ -211,7 +211,7 @@ internal sealed partial class MainWindow
         audio.Children.Add(observed);
         audio.Children.Add(brightness);
         audio.Children.Add(ActionButton(T("Apply brightness", "Применить яркость"), () =>
-            RunAsync("brightness", (int)brightness.Value, data => devices = data), () => ready && devices.Number("brightness") is not null));
+            RunAsync("brightness", (int)brightness.Value, ApplyBrightnessState), () => ready && devices.Number("brightness") is not null));
         audio.Children.Add(volume);
         audio.Children.Add(ActionButton(T("Apply volume", "Применить громкость"), () =>
             RunAsync("volume", (int)volume.Value, data => devices = data), () => ready && devices.Number("volume") is not null));
@@ -255,7 +255,7 @@ internal sealed partial class MainWindow
             else setTemperature(-1);
             boostNow.Text = "NVIDIA Dynamic Boost · " + FlagLabel(telemetry.Flag("boost"));
             setBoost(telemetry.Flag("boost") switch { true => 1, false => 2, _ => -1 });
-            nvidiaPanel.Visibility = machine.Flag("target") == true ? Visibility.Visible : Visibility.Collapsed;
+            nvidiaPanel.Visibility = machine.Flag("nvidia") == true ? Visibility.Visible : Visibility.Collapsed;
             observed.Text = $"{T("Brightness", "Яркость")} {Reading(devices, "brightness", "%")}    {T("Volume", "Громкость")} {Reading(devices, "volume", "%")}";
             if (devices.Number("brightness") is { } currentBrightness) setBrightness(currentBrightness);
             if (devices.Number("volume") is { } currentVolume) setVolume(currentVolume);

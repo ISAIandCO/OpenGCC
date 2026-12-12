@@ -33,6 +33,12 @@ pub enum DeviceAction {
     Bluetooth(bool),
 }
 
+impl DeviceAction {
+    pub fn changes_brightness(self) -> bool {
+        matches!(self, Self::Brightness(_) | Self::BrightnessStep(_))
+    }
+}
+
 #[derive(Default)]
 pub struct Devices {
     pub brightness: Option<u8>,
@@ -74,7 +80,7 @@ fn brightness(wmi: &WMIConnection) -> Result<PanelBrightness> {
     Ok(panel)
 }
 
-fn set_brightness(request: impl FnOnce(u8) -> u8) -> Result<()> {
+fn set_brightness(request: impl FnOnce(u8) -> u8) -> Result<u8> {
     let wmi = WMIConnection::with_namespace_path("ROOT\\WMI")?;
     let panel = brightness(&wmi)?;
     let requested = request(panel.current);
@@ -99,10 +105,14 @@ fn set_brightness(request: impl FnOnce(u8) -> u8) -> Result<()> {
                 brightness: actual,
             },
         )?;
-        if brightness(&wmi)?.current != actual {
-            return Err(
-                io::Error::other("The panel did not confirm the requested brightness").into(),
-            );
+        let deadline = Instant::now() + Duration::from_millis(450);
+        while brightness(&wmi)?.current != actual {
+            if Instant::now() >= deadline {
+                return Err(
+                    io::Error::other("The panel did not confirm the requested brightness").into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     power::save_brightness(actual).map_err(|error| {
@@ -110,7 +120,7 @@ fn set_brightness(request: impl FnOnce(u8) -> u8) -> Result<()> {
             "The brightness was applied but could not be saved in the Windows power plan ({error})"
         ))
     })?;
-    Ok(())
+    Ok(actual)
 }
 
 struct WinRt;
@@ -194,16 +204,27 @@ fn set_radio(kind: RadioKind, enable: bool) -> Result<()> {
 }
 
 pub fn controls(action: DeviceAction) -> Result<Devices> {
-    let winrt = WinRt::initialize();
-    match action {
-        DeviceAction::Brightness(percent) => set_brightness(|_| percent)?,
-        DeviceAction::BrightnessStep(increase) => set_brightness(|current| {
+    let confirmed_brightness = match action {
+        DeviceAction::Brightness(percent) => Some(set_brightness(|_| percent)?),
+        DeviceAction::BrightnessStep(increase) => Some(set_brightness(|current| {
             if increase {
                 current.saturating_add(10).min(100)
             } else {
                 current.saturating_sub(10)
             }
-        })?,
+        })?),
+        _ => None,
+    };
+    if confirmed_brightness.is_some() {
+        return Ok(Devices {
+            brightness: confirmed_brightness,
+            ..Devices::default()
+        });
+    }
+
+    let winrt = WinRt::initialize();
+    match action {
+        DeviceAction::Brightness(_) | DeviceAction::BrightnessStep(_) | DeviceAction::Read => {}
         DeviceAction::Volume(percent) => unsafe {
             audio()?.SetMasterVolumeLevelScalar(f32::from(percent) / 100.0, null())?;
         },
@@ -216,7 +237,6 @@ pub fn controls(action: DeviceAction) -> Result<Devices> {
             set_radio(RadioKind::WiFi, !enabled)?;
         }
         DeviceAction::Bluetooth(value) => set_radio(RadioKind::Bluetooth, value)?,
-        DeviceAction::Read => {}
     }
     let mut devices = Devices::default();
     if let Ok(wmi) = WMIConnection::with_namespace_path("ROOT\\WMI") {

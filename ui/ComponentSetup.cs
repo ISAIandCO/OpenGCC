@@ -56,7 +56,7 @@ internal sealed partial class MainWindow
             finally { repairingService = false; if (!exiting) UpdateControls(); }
         }, () => ready && !smoke && !repairingService, true);
         card.Children.Add(button);
-        return () => button.Visibility = !smoke && machine.Flag("target") == true && machine.Flag("connected") != true
+        return () => button.Visibility = !smoke && HasFirmwareProfile && machine.Flag("connected") != true
             ? Visibility.Visible : Visibility.Collapsed;
     }
 }

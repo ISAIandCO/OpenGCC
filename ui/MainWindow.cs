@@ -369,6 +369,9 @@ internal sealed partial class MainWindow : Window
 
     private bool Foreground => visible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
     private bool CoolingSensors => page is Page.Monitoring or Page.Cooling || page == Page.General && machine.Flag("connected") == true;
+    private string? confirmedFanMode;
+    private bool HasFirmwareProfile => machine.Text("firmware_profile") is not null;
+    private bool FirmwareSupports(string key) => machine.Property("capabilities").Flag(key) == true;
     private bool CanWrite => ready && !smoke && machine.Flag("writable") == true && system.Flag("access") == true &&
         system.Text("conflict") is null;
 
@@ -392,6 +395,7 @@ internal sealed partial class MainWindow : Window
             var data = await backend.CallAsync("sample");
             if (generation != refreshGeneration || exiting) return;
             telemetry = data;
+            confirmedFanMode = data.Text("mode");
             UpdateControls();
         }
         catch (Exception error)
@@ -455,10 +459,14 @@ internal sealed partial class MainWindow : Window
         {
             case "machine":
                 machine = data;
-                if (machine.Flag("connected") != true) telemetry = curve = default;
+                if (machine.Flag("connected") != true)
+                {
+                    telemetry = curve = default;
+                    confirmedFanMode = null;
+                }
                 UpdateControls();
                 UpdateTimer();
-                if (!smoke && machine.Flag("target") == true) _ = DetectLightingAsync();
+                if (!smoke) _ = DetectLightingAsync();
                 if (Foreground) _ = RefreshAsync();
                 break;
             case "system":
@@ -470,8 +478,14 @@ internal sealed partial class MainWindow : Window
                 devices = data;
                 UpdateControls();
                 break;
+            case "brightness":
+                ApplyBrightnessState(data);
+                UpdateControls();
+                break;
             case "fanHotkey":
-                Osd(ModeName(data.String()));
+                confirmedFanMode = data.String();
+                UpdateControls();
+                Osd(ModeName(confirmedFanMode));
                 if (Foreground) _ = SampleAsync();
                 break;
             case "touchpad":
@@ -503,6 +517,7 @@ internal sealed partial class MainWindow : Window
                 refreshGeneration++;
                 ready = false;
                 machine = system = devices = telemetry = curve = disks = default;
+                confirmedFanMode = null;
                 SetLighting(default);
                 Report(T("The hardware backend stopped. Reconnecting…", "Аппаратный модуль завершил работу. Восстанавливаю подключение…"), true);
                 UpdateTimer();
@@ -510,6 +525,19 @@ internal sealed partial class MainWindow : Window
                 ScheduleReconnect();
                 break;
         }
+    }
+
+    private void ApplyBrightnessState(JsonElement data)
+    {
+        if (data.Number("brightness") is not int brightness) return;
+        devices = JsonSerializer.SerializeToElement(new
+        {
+            brightness,
+            volume = devices.Number("volume"),
+            muted = devices.Flag("muted"),
+            wifi = devices.Flag("wifi"),
+            bluetooth = devices.Flag("bluetooth")
+        });
     }
 
     private void Osd(string message)
@@ -547,7 +575,6 @@ internal sealed partial class MainWindow : Window
         UpdateControls();
         try
         {
-            if (pendingSample is { } sample) await sample;
             await action();
         }
         catch (Exception error) { Report(error.Message, true); }
@@ -622,7 +649,7 @@ internal sealed partial class MainWindow : Window
     private string AccessStatus()
     {
         if (!ready) return T("Connecting to the hardware backend…", "Подключение к аппаратному модулю…");
-        if (machine.Flag("target") != true) return T("AORUS 5 SE4 was not detected.", "AORUS 5 SE4 не обнаружен.");
+        if (!HasFirmwareProfile) return T("No verified firmware profile for this hardware.", "Для этого оборудования нет подтверждённого профиля прошивки.");
         if (system.Text("conflict") is { } process) return T($"Hardware control is in use by {process}.", $"Оборудованием управляет {process}.");
         if (machine.Text("reason") is { } serviceError && serviceError.StartsWith("OpenGCC hardware service:", StringComparison.Ordinal))
             return T($"Hardware service unavailable. {serviceError[(serviceError.IndexOf(':') + 1)..].Trim()}",
@@ -631,8 +658,8 @@ internal sealed partial class MainWindow : Window
             return T("The OpenGCC firmware schema is missing. Install or repair the hardware service.",
                 "Отсутствует схема прошивки OpenGCC. Установите или восстановите службу оборудования.");
         if (machine.Flag("writable") != true) return machine.Text("reason") ??
-            T("AORUS firmware write access is unavailable.", "Запись в прошивку AORUS недоступна.");
-        return system.Flag("access") == true ? T("AORUS hardware control enabled", "Управление оборудованием AORUS включено") :
+            T("Firmware write access is unavailable.", "Запись в прошивку недоступна.");
+        return system.Flag("access") == true ? T("Firmware control enabled", "Управление прошивкой включено") :
             T("Enable hardware control in Settings.", "Включите управление оборудованием в настройках.");
     }
 
