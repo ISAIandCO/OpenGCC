@@ -214,7 +214,7 @@ impl Bridge {
             .baseline
             .zip(self.draft)
             .is_some_and(|(before, after)| valid_curve_edit(&before, &after));
-        json!({"points": points, "applicable": self.capabilities.curve && valid && self.baseline != self.draft,
+        json!({"points": points, "applicable": false,
             "editable": baseline_len.is_some(), "valid": valid})
     }
 

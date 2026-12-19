@@ -712,6 +712,28 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires idle SE4 v3 service and a previously saved curve"]
+    fn installed_service_matches_saved_table_without_writes() {
+        let expected = super::super::firmware::saved_curve().expect("No saved curve");
+        let mut client = Client::connect(0).unwrap();
+        assert!(matches!(
+            client.call(&Command::Probe).unwrap(),
+            Reply::Machine {
+                profile: Some(crate::model::FirmwareProfile::Se4Fb0f),
+                connected: true,
+                writable: true,
+                ..
+            }
+        ));
+        let Reply::Curve(live) = client.call(&Command::Curve).unwrap() else {
+            panic!("Curve read failed")
+        };
+        assert!(live == expected, "One or more EC slots changed");
+        assert!(matches!(client.call(&Command::Quit).unwrap(), Reply::Quit));
+        println!("Verified all 15 live EC pairs against the saved profile.");
+    }
+
+    #[test]
     fn stale_duplicate_or_wrong_protocol_fails_before_dispatch() {
         let bytes = br#"{"version":3,"sequence":1,"command":"Probe"}"#;
         assert!(decode_request(bytes, 1).is_ok());

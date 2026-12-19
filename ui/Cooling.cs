@@ -39,8 +39,8 @@ internal sealed partial class MainWindow
         var chart = new Canvas { Height = 255, Style = Style("OpenGCCCurveBackground") };
         AutomationProperties.SetName(chart, T("Fan duty by temperature", "Скорость вентилятора по температуре"));
         editor.Children.Add(origin);
-        editor.Children.Add(Text(T("Draft only. The stock safety envelope and EC interpolation are unverified. Fn + Esc skips Curve. Fixed duty below maximum and separate curves are unavailable.",
-            "Только черновик. Заводские пределы и интерполяция EC не подтверждены. Fn + Esc пропускает кривую. Раздельные кривые и фиксированная скорость ниже максимума недоступны.")));
+        editor.Children.Add(Text(T("Choose Custom curve under Fan modes to use the previously applied table. OpenGCC restores it on startup when all 15 firmware slots match. Editing the preview does not rewrite the firmware.",
+            "Выберите режим «Пользовательская кривая», чтобы включить ранее применённую таблицу. При запуске OpenGCC восстановит режим, если все 15 слотов совпадут и датчики пройдут проверку. Правки черновика не записываются в прошивку.")));
         editor.Children.Add(chart);
         var pointPicker = Choices(T("Control point", "Точка кривой"), []);
         var temperature = NumberBox(T("Temperature (°C)", "Температура (°C)"), 0, 100, 0);
@@ -70,14 +70,6 @@ internal sealed partial class MainWindow
             () => RunAsync("curve", null, data => curve = data), () => machine.Flag("connected") == true && FirmwareSupports("curve_read")));
         editor.Children.Add(ActionButton(T("Reset edits", "Сбросить правки"),
             () => RunAsync("curveReset", null, data => curve = data), editable));
-        editor.Children.Add(ActionButton(T("Apply curve", "Применить кривую"),
-            () => RunAsync("curveSet", null, data =>
-            {
-                curve = data;
-                confirmedFanMode = "Curve";
-            }, sampleAfter: true),
-            () => CanWrite && FirmwareSupports("curve") && system.Number("source") == 1 &&
-                curve.Flag("applicable") == true, true));
         Pair(modes, editor);
 
         Task EditPointAsync(int index, double temp, double percent)

@@ -6,12 +6,6 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     (Get-CimInstance Win32_ComputerSystem).Manufacturer -like '*GIGABYTE*') {
     throw 'This rehearsal requires a clean GitHub-hosted Windows image.'
 }
-$old = Join-Path $env:RUNNER_TEMP 'opengcc-prior'
-$archive = "$old.zip"
-Invoke-WebRequest 'https://github.com/ISAIandCO/OpenGCC/releases/download/v0.4.6/OpenGCC-windows-x64.zip' -OutFile $archive
-if ((Get-FileHash $archive).Hash -ne 'feb9754d50a50481e10718fb6870cba1f3c1c61433b6ca37b61465127ff75f1d') {throw 'Unexpected previous release'}
-Expand-Archive $archive $old
-$previous = Join-Path $old 'OpenGCC.Hardware.msi'
 $next = (Resolve-Path 'dist/verify/OpenGCC.Hardware.msi').Path
 function Invoke-ServicePackage([string]$Action, [string]$Package) {
     $child = Start-Process msiexec.exe -ArgumentList "$Action ""$Package"" /qn /norestart" -WindowStyle Hidden -Wait -PassThru
@@ -29,9 +23,22 @@ function Invoke-ServicePackage([string]$Action, [string]$Package) {
         Get-CimClass -Namespace root/WMI -ClassName $class -ErrorAction Stop | Out-Null
     }
 }
-Invoke-ServicePackage /i $previous
-Invoke-ServicePackage /i $next
-Invoke-ServicePackage /fa $next
-Invoke-ServicePackage /x $next
-Invoke-ServicePackage /i $previous
-Invoke-ServicePackage /x $previous
+$versions = [ordered]@{
+    '0.4.6' = 'feb9754d50a50481e10718fb6870cba1f3c1c61433b6ca37b61465127ff75f1d'
+    '0.5.0' = '7563f6132ba242661712e0945f2b02b8d0102f175554fc9f03ee0c6e446bb1f5'
+}
+foreach ($version in $versions.Keys) {
+    Write-Host "Checking upgrade and return to $version"
+    $old = Join-Path $env:RUNNER_TEMP "opengcc-prior-$version"
+    $archive = "$old.zip"
+    Invoke-WebRequest "https://github.com/ISAIandCO/OpenGCC/releases/download/v$version/OpenGCC-windows-x64.zip" -OutFile $archive
+    if ((Get-FileHash $archive).Hash -ne $versions[$version]) {throw 'Unexpected previous release'}
+    Expand-Archive $archive $old
+    $previous = Join-Path $old 'OpenGCC.Hardware.msi'
+    Invoke-ServicePackage /i $previous
+    Invoke-ServicePackage /i $next
+    Invoke-ServicePackage /fa $next
+    Invoke-ServicePackage /x $next
+    Invoke-ServicePackage /i $previous
+    Invoke-ServicePackage /x $previous
+}

@@ -403,12 +403,54 @@ impl Mode {
     }
 }
 
-const CURVE_BLOCKED: &str =
-    "Curve activation is blocked: stock envelope and EC interpolation are unverified. Use Normal.";
+const CURVE_BLOCKED: &str = "Curve: no matching saved table or the thermal checks failed. Read the firmware curve. / Нет совпадающей сохранённой таблицы или не пройдены проверки охлаждения. Считайте кривую из прошивки.";
+
+// Resume only the user's previously applied table, never an edited draft.
+// These rejection thresholds are not a model of EC interpolation.
+fn resumable_curve(table: &Curve) -> bool {
+    let Some(len) = curve_len(table) else {
+        return false;
+    };
+    let by = |temp, duty| {
+        table[..len]
+            .iter()
+            .any(|p| p.temperature <= temp && p.duty >= duty)
+    };
+    by(75, 58)
+        && by(80, 115)
+        && by(85, 226)
+        && table[len - 1..].iter().all(|p| p.duty >= 226)
+        && table.iter().all(|p| p.temperature < 75 || p.duty >= 58)
+}
+
+fn check_saved_curve(expected: &Curve, read: impl FnOnce() -> Result<Curve>) -> Result<()> {
+    if !resumable_curve(expected) {
+        return Err(io::Error::other(CURVE_BLOCKED).into());
+    }
+    let actual = read()?;
+    if &actual != expected {
+        let changed = actual
+            .iter()
+            .zip(expected)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i + 1))
+            .collect::<Vec<_>>();
+        return Err(io::Error::other(format!("Curve not restored. Changed EC slots / Кривая не восстановлена. Изменились слоты EC: {changed:?}")).into());
+    }
+    Ok(())
+}
+
+fn curve_feedback(t: &Telemetry) -> bool {
+    matches!((t.cpu,t.gpu,t.rpm1,t.rpm2),
+        (Some(cpu @ 1..=89),Some(gpu @ 1..=84),Some(a),Some(b))
+            if a <= 10000 && b <= 10000 && (cpu < 65 || a > 0) && (gpu < 65 || b > 0))
+}
+
 enum FanRequest {
     Select(Mode),
+    Resume(Curve),
     EditCurve { baseline: Curve, draft: Curve },
-    Cycle,
+    Cycle(Option<Curve>),
 }
 
 impl FanRequest {
@@ -426,8 +468,19 @@ impl FanRequest {
                 Err(io::Error::other("Missing Maximum method or independent fan feedback").into())
             }
             Self::Select(mode) => Ok(mode),
-            Self::Cycle if current == Mode::Normal && !maximum => Ok(Mode::Gaming),
-            Self::Cycle => Ok(current.next_for_hotkey()),
+            Self::Resume(expected) => {
+                check_saved_curve(&expected, read_curve)?;
+                Ok(Mode::Curve)
+            }
+            Self::Cycle(Some(expected)) if matches!(current, Mode::Maximum | Mode::Fixed) => {
+                if check_saved_curve(&expected, read_curve).is_ok() {
+                    Ok(Mode::Curve)
+                } else {
+                    Ok(current.next_for_hotkey())
+                }
+            }
+            Self::Cycle(_) if current == Mode::Normal && !maximum => Ok(Mode::Gaming),
+            Self::Cycle(_) => Ok(current.next_for_hotkey()),
             Self::EditCurve { baseline, draft } => {
                 if !valid_curve_edit(&baseline, &draft) {
                     return Err(io::Error::other("Invalid draft format").into());
@@ -571,7 +624,16 @@ impl Firmware {
             rpm2: has("getRpm2"),
             maximum: cooling && self.maximum_supported(),
             curve_read: has("GetFanIndexValue"),
-            curve: false,
+            curve: cooling
+                && [
+                    "GetFanIndexValue",
+                    "getRpm1",
+                    "getRpm2",
+                    "getCpuTemp",
+                    "getGpuTemp1",
+                ]
+                .iter()
+                .all(|name| has(name)),
             charge: writes(&["SetChargePolicy", "SetChargeStop"])
                 && self.charge_limit_value().is_some(),
             boost: writes(&["SetDynamicBoostStatus"]) && self.boost_enabled().is_ok(),
@@ -689,10 +751,18 @@ impl Firmware {
     }
 
     fn set_flags(&self, mode: Mode) -> Result<()> {
-        if matches!(mode, Mode::Curve | Mode::Fixed | Mode::Other) {
+        if matches!(mode, Mode::Fixed | Mode::Other) {
             return Err(io::Error::other(CURVE_BLOCKED).into());
         }
-        if mode == Mode::Maximum {
+        if mode == Mode::Curve {
+            self.leave_step_mode()?;
+            self.write("SetAutoFanStatus", 0)?;
+            self.write("SetNvThermalTarget", 0)?;
+            if self.fan_state()?.mode() != Mode::Normal {
+                return Err(io::Error::other("Normal cooling not confirmed before Curve").into());
+            }
+            self.write("SetStepFanStatus", 1)?;
+        } else if mode == Mode::Maximum {
             self.write("SetAutoFanStatus", 0)?;
             self.write("SetNvThermalTarget", 0)?;
             self.write("SetFixedFanSpeed", MAX_DUTY)?;
@@ -773,6 +843,14 @@ impl Firmware {
         self.writer()?.needs(COOLING_METHODS)?;
         let old = self.fan_state()?.mode();
         let mode = request.resolve(old, self.maximum_supported(), || self.read_curve())?;
+        if mode == Mode::Curve {
+            // Indexed reads can take seconds. Recheck ownership and the live mode before writing.
+            self.authorize()?;
+            let sample = self.telemetry();
+            if sample.mode != Some(old) || !curve_feedback(&sample) {
+                return Err(io::Error::other("Curve: check temperatures, both tachometers and mode / Проверьте температуры, оба тахометра и режим").into());
+            }
+        }
         if mode == Mode::Maximum {
             let before = self.telemetry();
             if before.cpu.is_none()
@@ -788,12 +866,23 @@ impl Firmware {
         if old == Mode::Other && mode != Mode::Normal {
             return Err(io::Error::other("Unrecognized fan mode. Select Normal first.").into());
         }
-        if old == mode && mode != Mode::Maximum {
+        if old == mode && !matches!(mode, Mode::Maximum | Mode::Curve) {
             return Ok(mode);
         }
         recovery::begin(old, mode)?;
         let result = (|| -> Result<()> {
-            self.set_flags(mode)?;
+            if old != mode || mode != Mode::Curve {
+                self.set_flags(mode)?;
+            }
+            if mode == Mode::Curve {
+                let sample = self.telemetry();
+                if sample.mode != Some(mode) || !curve_feedback(&sample) {
+                    return Err(io::Error::other(
+                        "Curve feedback failed / Не подтверждено охлаждение по кривой",
+                    )
+                    .into());
+                }
+            }
             if mode == Mode::Maximum {
                 let mut consecutive = 0;
                 for _ in 0..10 {
@@ -1093,9 +1182,25 @@ fn machine() -> Result<Identity> {
 }
 
 #[derive(Default)]
-struct SelectedCooling(Option<Mode>);
+struct SelectedCooling(Option<Mode>, Option<Curve>);
 
 impl SelectedCooling {
+    fn preferences(&mut self, preferred: &Preferences) {
+        self.1 = preferred.curve.filter(resumable_curve);
+        self.0 = preferred
+            .cooling
+            .filter(|m| matches!(m, Mode::Normal | Mode::Gaming | Mode::Eco | Mode::Curve));
+    }
+
+    fn request(&self, mode: Mode) -> Result<FanRequest> {
+        if mode == Mode::Curve {
+            return self
+                .1
+                .map(FanRequest::Resume)
+                .ok_or_else(|| io::Error::other(CURVE_BLOCKED).into());
+        }
+        Ok(FanRequest::Select(mode))
+    }
     fn record(&mut self, mode: Mode) -> Mode {
         self.0 = Some(mode);
         mode
@@ -1113,7 +1218,7 @@ fn sync_cooling(f: &Firmware, saved: &SelectedCooling) -> Result<()> {
         if mode != Mode::Normal {
             f.authorize()?;
         }
-        f.change_fan(FanRequest::Select(mode))?;
+        f.change_fan(saved.request(mode)?)?;
     }
     Ok(())
 }
@@ -1130,6 +1235,8 @@ impl Command {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Preferences {
     cooling: Option<Mode>,
+    #[serde(default)]
+    curve: Option<Curve>,
     boost: Option<bool>,
     charge_limit: Option<u8>,
 }
@@ -1138,6 +1245,7 @@ impl Preferences {
     fn load() -> Self {
         Self {
             cooling: Mode::saved(),
+            curve: saved_curve(),
             boost: settings::read_num("DynamicBoost")
                 .filter(|&value| value <= 1)
                 .map(|value| value == 1),
@@ -1424,10 +1532,19 @@ fn handle(
                 _ => None,
             };
             if let Some(preferred) = preferred {
-                selected_cooling.0 = preferred
-                    .cooling
-                    .filter(|mode| matches!(mode, Mode::Normal | Mode::Gaming | Mode::Eco));
-                sync_cooling(f, selected_cooling)?;
+                selected_cooling.preferences(&preferred);
+                let restore = if selected_cooling.0 == Some(Mode::Curve) {
+                    selected_cooling
+                        .request(Mode::Curve)
+                        .and_then(|req| f.change_fan(req))
+                        .map(|_| ())
+                } else {
+                    sync_cooling(f, selected_cooling)
+                };
+                if let Err(error) = restore {
+                    selected_cooling.0 = None;
+                    return Err(error);
+                }
                 if preferred.boost == Some(false) && f.boost_enabled().ok() == Some(true) {
                     f.change_boost(false)?;
                 }
@@ -1519,6 +1636,14 @@ fn handle(
                 )
                 .into());
             }
+            if selected_cooling.0 == Some(Mode::Curve) {
+                let sample = f.telemetry();
+                if sample.mode != Some(Mode::Curve) || !curve_feedback(&sample) {
+                    selected_cooling.0 = None;
+                    f.restore_owned()?;
+                    return Err(io::Error::other("Curve feedback lost. Normal restored / Потеряна обратная связь. Восстановлен обычный режим").into());
+                }
+            }
             return Ok(Reply::Heartbeat);
         }
         Command::Curve => {
@@ -1532,22 +1657,16 @@ fn handle(
             if mode != Mode::Normal {
                 f.authorize()?;
             }
-            *selected_cooling = SelectedCooling::default();
-            selected_cooling
-                .record(f.change_fan(
-                    curve.map_or(FanRequest::Select(mode), |(baseline, draft)| {
-                        FanRequest::EditCurve { baseline, draft }
-                    }),
-                )?)
-                .save()?;
-            if let Some((_, curve)) = curve {
-                save_curve(&curve)?;
-                return Ok(Reply::CurveApplied(curve));
-            }
+            let request = match curve {
+                Some((baseline, draft)) => FanRequest::EditCurve { baseline, draft },
+                None => selected_cooling.request(mode)?,
+            };
+            selected_cooling.0 = None;
+            selected_cooling.record(f.change_fan(request)?).save()?;
         }
         Command::FanKey => {
             f.authorize()?;
-            let request = f.change_fan(FanRequest::Cycle);
+            let request = f.change_fan(FanRequest::Cycle(selected_cooling.1));
             if request.is_err() {
                 *selected_cooling = SelectedCooling::default();
             }
@@ -1684,13 +1803,13 @@ mod tests {
     fn unqualified_curve_is_skipped_without_active_queries() {
         let no_read = || panic!("unnecessary curve read");
         assert_eq!(
-            FanRequest::Cycle
+            FanRequest::Cycle(None)
                 .resolve(Mode::Maximum, true, no_read)
                 .unwrap(),
             Mode::Gaming
         );
         assert_eq!(
-            FanRequest::Cycle
+            FanRequest::Cycle(None)
                 .resolve(Mode::Normal, false, no_read)
                 .unwrap(),
             Mode::Gaming
@@ -1705,6 +1824,156 @@ mod tests {
                 .resolve(Mode::Normal, true, no_read)
                 .is_err()
         );
+    }
+
+    #[test]
+    #[ignore = "reads the current user selection only, without invoking firmware"]
+    fn installed_user_curve_can_be_resumed() {
+        let saved = Preferences::load();
+        assert!(
+            saved.cooling == Some(Mode::Curve),
+            "Curve is not the selected mode"
+        );
+        let mut selected = SelectedCooling::default();
+        selected.preferences(&saved);
+        assert!(
+            selected.request(Mode::Curve).is_ok(),
+            "Stored table did not pass the resumption checks"
+        );
+        println!(
+            "Saved Curve mode and 15-slot settings accepted. Live EC comparison still required."
+        );
+    }
+
+    fn fixture_curve() -> Curve {
+        std::array::from_fn(|i| {
+            let (temperature, duty) =
+                [(30, 0), (45, 32), (60, 78), (68, 118), (73, 160), (75, 227)]
+                    .get(i)
+                    .copied()
+                    .unwrap_or((75, 226));
+            FanPoint { temperature, duty }
+        })
+    }
+
+    #[test]
+    fn startup_resumes_saved_curve_after_serialization_without_rewriting_slots() {
+        let table = fixture_curve();
+        let prefs = Preferences {
+            cooling: Some(Mode::Curve),
+            curve: Some(table),
+            boost: None,
+            charge_limit: None,
+        };
+        let wire = serde_json::to_vec(&Command::ApplyPreferences(prefs)).unwrap();
+        let Command::ApplyPreferences(saved) = serde_json::from_slice(&wire).unwrap() else {
+            panic!()
+        };
+        let mut selection = SelectedCooling::default();
+        selection.preferences(&saved);
+        let mode = selection.if_changed(Mode::Normal).unwrap();
+        let mut reads = 0;
+        let confirmed = selection
+            .request(mode)
+            .unwrap()
+            .resolve(Mode::Normal, true, || {
+                reads += 1;
+                Ok(table)
+            })
+            .unwrap();
+        assert_eq!(confirmed, Mode::Curve);
+        assert_eq!(reads, 1);
+        assert_eq!(selection.if_changed(confirmed), None);
+        assert_eq!(selection.if_changed(Mode::Eco), Some(Mode::Curve));
+        assert_eq!(
+            FanRequest::Cycle(selection.1)
+                .resolve(Mode::Maximum, true, || Ok(table))
+                .unwrap(),
+            Mode::Curve
+        );
+    }
+
+    #[test]
+    fn startup_rejects_replaced_slots_missing_settings_and_missing_reads() {
+        let table = fixture_curve();
+        for index in 0..POINTS {
+            let mut other = table;
+            other[index].duty ^= 1;
+            assert!(
+                FanRequest::Resume(table)
+                    .resolve(Mode::Normal, true, || Ok(other))
+                    .is_err()
+            );
+            assert_eq!(
+                FanRequest::Cycle(Some(table))
+                    .resolve(Mode::Maximum, true, || Ok(other))
+                    .unwrap(),
+                Mode::Gaming
+            );
+        }
+        let missing: Preferences = serde_json::from_str(r#"{"cooling":"Curve"}"#).unwrap();
+        let mut selection = SelectedCooling::default();
+        selection.preferences(&missing);
+        assert!(selection.request(Mode::Curve).is_err());
+        assert!(
+            FanRequest::Resume(table)
+                .resolve(Mode::Normal, true, || Err(
+                    io::Error::other("read failed").into()
+                ))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn startup_rejects_corruption_weak_tables_and_automatic_maximum() {
+        let mut weak = fixture_curve();
+        for p in &mut weak {
+            p.duty = 1;
+        }
+        assert!(
+            FanRequest::Resume(weak)
+                .resolve(Mode::Normal, true, || panic!("must not read"))
+                .is_err()
+        );
+        let mut late = fixture_curve();
+        for p in &mut late[5..] {
+            p.temperature = 100;
+        }
+        assert!(!resumable_curve(&late));
+        let mut corrupt = fixture_curve();
+        corrupt[14].duty = 0;
+        assert!(!resumable_curve(&corrupt));
+        let mut selection = SelectedCooling::default();
+        selection.preferences(&Preferences {
+            cooling: Some(Mode::Maximum),
+            curve: Some(fixture_curve()),
+            boost: None,
+            charge_limit: None,
+        });
+        assert_eq!(selection.0, None);
+    }
+
+    #[test]
+    fn curve_monitor_checks_both_channels_and_missing_temperatures() {
+        let mut t = Telemetry {
+            cpu: Some(60),
+            gpu: Some(50),
+            rpm1: Some(0),
+            rpm2: Some(0),
+            ..Default::default()
+        };
+        assert!(curve_feedback(&t));
+        t.gpu = Some(70);
+        assert!(!curve_feedback(&t));
+        t.rpm2 = Some(2200);
+        assert!(curve_feedback(&t));
+        t.rpm1 = None;
+        assert!(!curve_feedback(&t));
+        t.rpm1 = Some(2300);
+        t.cpu = None;
+        assert!(!curve_feedback(&t));
+        t.cpu = Some(90);
+        assert!(!curve_feedback(&t));
     }
 
     #[test]
