@@ -297,6 +297,12 @@ pub struct DiskTelemetry {
     pub power_on_hours: Option<u64>,
     pub bytes_written: Option<u64>,
     pub bytes_read: Option<u64>,
+    pub warning: Option<u8>,
+    pub spare: Option<u8>,
+    pub media_errors: Option<u64>,
+    pub unsafe_shutdowns: Option<u64>,
+    pub warning_minutes: Option<u32>,
+    pub critical_minutes: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -404,6 +410,12 @@ fn parse_nvme(response: &[u8]) -> Option<DiskTelemetry> {
     Some(DiskTelemetry {
         temperature: (temperature != 0).then_some(i32::from(temperature) - 273),
         wear: Some(log.PercentageUsed),
+        warning: Some(data[0]),
+        spare: (log.AvailableSpare <= 100).then_some(log.AvailableSpare),
+        media_errors: u128::from_le_bytes(log.MediaErrors).try_into().ok(),
+        unsafe_shutdowns: u128::from_le_bytes(log.UnsafeShutdowns).try_into().ok(),
+        warning_minutes: Some(log.WarningCompositeTemperatureTime),
+        critical_minutes: Some(log.CriticalCompositeTemperatureTime),
         power_on_hours: u128::from_le_bytes(log.PowerOnHours).try_into().ok(),
         bytes_written: bytes(log.DataUnitWritten),
         bytes_read: bytes(log.DataUnitRead),
@@ -510,13 +522,25 @@ mod tests {
         }
         let log = &mut response[header..];
         log[1..3].copy_from_slice(&307_u16.to_le_bytes());
-        log[5] = 15;
+        log[0] = 4;
+        log[3] = 90;
+        log[5] = 115;
+        log[144] = 3;
+        log[160] = 2;
+        log[192] = 8;
+        log[196] = 5;
         log[48..64].copy_from_slice(&3_u128.to_le_bytes());
         log[128..144].copy_from_slice(&12_357_u128.to_le_bytes());
 
         let result = parse_nvme(&response).unwrap();
         assert_eq!(result.temperature, Some(34));
-        assert_eq!(result.wear, Some(15));
+        assert_eq!(result.wear, Some(115));
+        assert_eq!(result.warning, Some(4));
+        assert_eq!(result.spare, Some(90));
+        assert_eq!(result.unsafe_shutdowns, Some(3));
+        assert_eq!(result.media_errors, Some(2));
+        assert_eq!(result.warning_minutes, Some(8));
+        assert_eq!(result.critical_minutes, Some(5));
         assert_eq!(result.bytes_written, Some(1_536_000));
         assert_eq!(result.bytes_read, None);
         assert_eq!(result.power_on_hours, Some(12_357));

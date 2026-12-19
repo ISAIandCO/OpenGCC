@@ -9,7 +9,7 @@ namespace OpenGCC;
 
 internal sealed partial class MainWindow
 {
-    private const int FullDuty = 229;
+    private int FullDuty => machine.Number("maxDuty") is > 0 and <= 255 ? machine.Number("maxDuty")!.Value : 229;
 
     private void BuildCooling()
     {
@@ -21,7 +21,7 @@ internal sealed partial class MainWindow
         modes.Children.Add(sensors);
         modes.Children.Add(access);
         string[] modesInOrder = ["Normal", "Maximum", "Curve", "Gaming", "Eco"];
-        var mode = Choices(T("Select mode", "Выбор режима"), modesInOrder.Select(ModeName));
+        var mode = Choices(T("Select mode", "Выбор режима"), modesInOrder.Select(ModeName).ToArray());
         var setMode = FollowSelection(mode, scenarioSetting: true);
         modes.Children.Add(mode);
         modes.Children.Add(ActionButton(T("Apply mode", "Применить режим"), () =>
@@ -29,7 +29,8 @@ internal sealed partial class MainWindow
             string requested = modesInOrder[mode.SelectedIndex];
             return RunAsync("fan", requested, _ => confirmedFanMode = requested, sampleAfter: true);
         }, () => CanWrite && FirmwareSupports("cooling") && mode.SelectedIndex >= 0 &&
-            (modesInOrder[mode.SelectedIndex] != "Curve" || FirmwareSupports("curve")), true));
+            (modesInOrder[mode.SelectedIndex] != "Curve" || FirmwareSupports("curve")) &&
+            (modesInOrder[mode.SelectedIndex] != "Maximum" || FirmwareSupports("maximum")), true));
         mode.SelectionChanged += (_, _) => UpdateControls();
         modes.Children.Add(Text(T("Fn + Esc selects the next available mode.", "Fn + Esc включает следующий доступный режим.")));
 
@@ -38,6 +39,8 @@ internal sealed partial class MainWindow
         var chart = new Canvas { Height = 255, Style = Style("OpenGCCCurveBackground") };
         AutomationProperties.SetName(chart, T("Fan duty by temperature", "Скорость вентилятора по температуре"));
         editor.Children.Add(origin);
+        editor.Children.Add(Text(T("Draft only. The stock safety envelope and EC interpolation are unverified. Fn + Esc skips Curve. Fixed duty below maximum and separate curves are unavailable.",
+            "Только черновик. Заводские пределы и интерполяция EC не подтверждены. Fn + Esc пропускает кривую. Раздельные кривые и фиксированная скорость ниже максимума недоступны.")));
         editor.Children.Add(chart);
         var pointPicker = Choices(T("Control point", "Точка кривой"), []);
         var temperature = NumberBox(T("Temperature (°C)", "Температура (°C)"), 0, 100, 0);
@@ -64,7 +67,7 @@ internal sealed partial class MainWindow
         editor.Children.Add(ActionButton(T("Update point", "Обновить точку"), () => EditPointAsync(
             pointPicker.SelectedIndex, temperature.Value, speed.Value), editable));
         editor.Children.Add(ActionButton(T("Read firmware curve", "Считать кривую из прошивки"),
-            () => RunAsync("curve", null, data => curve = data), () => machine.Flag("connected") == true));
+            () => RunAsync("curve", null, data => curve = data), () => machine.Flag("connected") == true && FirmwareSupports("curve_read")));
         editor.Children.Add(ActionButton(T("Reset edits", "Сбросить правки"),
             () => RunAsync("curveReset", null, data => curve = data), editable));
         editor.Children.Add(ActionButton(T("Apply curve", "Применить кривую"),
@@ -185,6 +188,13 @@ internal sealed partial class MainWindow
         {
             string? observedMode = confirmedFanMode ?? telemetry.Text("mode");
             active.Text = ModeName(observedMode);
+            if (observedMode == "Maximum")
+                active.Text += " · " + (telemetry.Flag("spinup") switch
+                {
+                    true => T("Both fans rotating", "Оба вентилятора вращаются"),
+                    false => T("Check each fan", "Проверьте оба вентилятора"),
+                    _ => T("Rotation unconfirmed", "Вращение не подтверждено")
+                });
             setMode(Array.IndexOf(modesInOrder, observedMode));
             sensors.Text = $"CPU {Reading(telemetry, "cpu", " °C")}    GPU {Reading(telemetry, "gpu", " °C")}\n{FanReadings()}";
             access.Text = AccessStatus();
@@ -192,8 +202,8 @@ internal sealed partial class MainWindow
             origin.Text = curve.Flag("editable") == true
                 ? curve.Flag("valid") == true
                     ? T("Drag a point or edit its temperature and PWM.", "Перетащите точку или измените её температуру и ШИМ.")
-                    : T("To apply, put points in temperature order with non-decreasing PWM and a nonzero final PWM.",
-                        "Для применения расположите точки по температуре, задайте неубывающий ШИМ и ненулевой ШИМ последней точки.")
+                    : T("For a valid draft, put points in temperature order with non-decreasing PWM and a nonzero final PWM.",
+                        "Для корректного черновика расположите точки по температуре, задайте неубывающий ШИМ и ненулевой ШИМ последней точки.")
                 : data.ValueKind == JsonValueKind.Array
                     ? T("Saved preview. Read the active firmware curve to edit it.", "Сохранённая кривая. Для правки считайте активную кривую из прошивки.")
                     : T("Read the active firmware curve to edit it.", "Считайте активную кривую из прошивки для редактирования.");

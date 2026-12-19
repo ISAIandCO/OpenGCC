@@ -173,15 +173,16 @@ impl Bridge {
 
     fn system_state(&self) -> Value {
         let (source, battery) = power::supply().unwrap_or((255, None));
-        let (plan, values, managed) = power::state();
+        let (plan, values, managed, plan_id) = power::state();
         let profile = values.map(|current| {
             PowerProfile::PRESETS
                 .iter()
                 .position(|&preset| preset == current)
                 .unwrap_or(3)
         });
-        json!({"source": source, "battery": battery, "plan": plan, "managed_plan": managed,
+        json!({"source": source, "battery": battery, "plan": plan, "plan_id": plan_id, "managed_plan": managed,
             "profile": profile, "profile_values": values.map(PowerProfile::values),
+            "presets":PowerProfile::PRESETS.map(PowerProfile::values),
             "access": self.access,
             "temperature": self.display.observed(self.display_temperature),
             "conflict": self.profile.and_then(|_| firmware::conflict().ok().flatten())})
@@ -213,7 +214,7 @@ impl Bridge {
             .baseline
             .zip(self.draft)
             .is_some_and(|(before, after)| valid_curve_edit(&before, &after));
-        json!({"points": points, "applicable": valid && self.baseline != self.draft,
+        json!({"points": points, "applicable": self.capabilities.curve && valid && self.baseline != self.draft,
             "editable": baseline_len.is_some(), "valid": valid})
     }
 
@@ -250,6 +251,10 @@ impl Bridge {
         if self.quitting {
             return Err(io::Error::other("OpenGCC is shutting down").into());
         }
+        if self.smoke && op == "devices" {
+            success(id, json!({}));
+            return Ok(());
+        }
         let action = match op {
             "devices" => Some(DeviceAction::Read),
             "brightness" => Some(DeviceAction::Brightness(percent()?)),
@@ -269,6 +274,24 @@ impl Bridge {
                     id,
                     json!({"machine": self.machine, "system": self.system_state()}),
                 );
+                return Ok(());
+            }
+            "cpuPolicy" => {
+                success(id, power::processor_policy());
+                return Ok(());
+            }
+            "activity" if !self.smoke => {
+                std::thread::spawn(move || match super::activity::snapshot() {
+                    Ok(data) => success(id, data),
+                    Err(err) => error(Some(id), err),
+                });
+                return Ok(());
+            }
+            "topology" => {
+                std::thread::spawn(move || match display::topology() {
+                    Ok(data) => success(id, data),
+                    Err(err) => error(Some(id), err),
+                });
                 return Ok(());
             }
             "curveState" => {
@@ -319,6 +342,7 @@ impl Bridge {
             _ => {}
         }
         let command = match op {
+            "heartbeat" if self.connected => Command::Heartbeat,
             "probe" => Command::Probe,
             "hardwareAccess" => Command::HardwareAccess(boolean()?),
             "sample" => Command::Sample,
@@ -337,7 +361,7 @@ impl Bridge {
                     )
                     .into());
                 }
-                Command::Fan(Mode::Curve, Some(after))
+                Command::Fan(Mode::Curve, Some((before, after)))
             }
             "fan" => Command::Fan(
                 match value.as_str() {
@@ -445,6 +469,10 @@ impl Bridge {
                     if profile.is_some() && !self.smoke && let Err(err) = hotkeys::register(self.window) {
                         error(None, err);
                     }
+                    if !connected {
+                        self.baseline=None;
+                        self.recovered=false;
+                    }
                     if connected && !self.recovered {
                         self.recovered = true;
                         self.safe();
@@ -454,11 +482,13 @@ impl Bridge {
                         }
                     }
                     self.machine = json!({"label": label, "firmware_profile": profile, "capabilities": capabilities,
+                        "maximum": capabilities.maximum, "curveQualified": capabilities.curve,
+                        "protocol": 3, "maxDuty":crate::model::MAX_DUTY,
                         "nvidia": nvidia, "connected": connected, "writable": writable, "reason": reason});
                     ("machine", self.machine.clone())
                 }
                 Reply::Telemetry(t) => ("telemetry", json!({
-                    "cpu": t.cpu, "gpu": t.gpu, "rpm1": t.rpm1, "rpm2": t.rpm2, "duty1": t.duty1,
+                    "sampledAtMs":t.sampled_at_ms,"spinup":t.spinup,"cpu": t.cpu, "gpu": t.gpu, "rpm1": t.rpm1, "rpm2": t.rpm2, "duty1": t.duty1,
                     "duty2": t.duty2, "mode": t.mode.map(|mode| format!("{mode:?}")),
                     "boost": t.boost, "charge": t.charge, "memory": t.memory, "cpu_load": t.cpu_load
                 })),
@@ -469,7 +499,9 @@ impl Bridge {
                     json!({
                         "name": d.friendly_name, "bytes": d.size, "health": d.health_status, "type": d.media_type,
                         "bus": d.bus_type, "firmware": d.firmware_version, "temperature": telemetry.temperature,
-                        "wear": telemetry.wear, "power_on_hours": telemetry.power_on_hours,
+                        "wear": telemetry.wear, "warning":telemetry.warning, "spare":telemetry.spare,
+                        "media_errors":telemetry.media_errors,"unsafe_shutdowns":telemetry.unsafe_shutdowns,
+                        "warning_minutes":telemetry.warning_minutes,"critical_minutes":telemetry.critical_minutes, "power_on_hours": telemetry.power_on_hours,
                         "bytes_written": telemetry.bytes_written, "bytes_read": telemetry.bytes_read
                     })
                 }).collect::<Vec<_>>())),
@@ -491,8 +523,16 @@ impl Bridge {
                     }
                     ("system", self.system_state())
                 }
+                Reply::Heartbeat => ("heartbeat", Value::Null),
                 Reply::Done => ("changed", Value::Null),
                 Reply::Error(message) => {
+                    if message.contains("external controller") || message.contains("recovery failed") || message.contains("journal") {
+                        self.access=false;
+                        self.writable=false;
+                        self.machine["writable"]=json!(false);
+                        self.machine["reason"]=json!(message);
+                        send(json!({"event":"machine","data":self.machine}));
+                    }
                     error(id, message);
                     if self.quitting && self.pending.is_empty() {
                         unsafe { PostQuitMessage(1) };
@@ -552,6 +592,14 @@ unsafe extern "system" fn window_proc(
             }
             super::WM_SERVICE_LOST if !bridge.smoke && !bridge.quitting => {
                 bridge.recovered = false;
+                bridge.connected = false;
+                bridge.access = false;
+                bridge.writable = false;
+                bridge.capabilities = firmware::FirmwareCapabilities::default();
+                bridge.baseline = None;
+                bridge.machine =
+                    json!({"connected":false,"writable":false,"reason":"Service connection lost"});
+                send(json!({"event":"machine","data":bridge.machine}));
                 bridge.command(None, Command::Probe);
                 return 0;
             }
@@ -609,10 +657,14 @@ unsafe extern "system" fn window_proc(
 
 pub fn run() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args == ["--hardware-service"] {
         std::process::exit(super::hardware_helper::dispatch().map_or(1, |()| 0));
     }
-    if !args.iter().any(|arg| arg == "--bridge") {
+    if !args.iter().any(|arg| arg == "--bridge-v3") {
         return;
     }
     let smoke = args.iter().any(|arg| arg == "--smoke-test");

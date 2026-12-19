@@ -26,7 +26,7 @@ try {
     dotnet publish ui/OpenGCC.csproj --configuration Release --runtime win-x64 --no-restore --output $bundle "-p:Version=$version" -p:DebugType=None -p:DebugSymbols=false
     if ($LASTEXITCODE) { throw "WinUI publish failed ($LASTEXITCODE)." }
 
-    # shortcut: WinUI 1.8 publish omits some compiled resources, remove when the pinned SDK publishes them.
+    # shortcut: Some WinUI builds omit compiled resources, remove when the pinned SDK publishes them.
     $targetDir = dotnet msbuild ui/OpenGCC.csproj -nologo -property:Configuration=Release -property:RuntimeIdentifier=win-x64 -getProperty:TargetDir
     if ($LASTEXITCODE) { throw "Could not locate compiled WinUI resources ($LASTEXITCODE)." }
     $targetDir = (Resolve-Path -LiteralPath $targetDir).Path.TrimEnd([IO.Path]::DirectorySeparatorChar)
@@ -50,7 +50,7 @@ try {
     Copy-Item -LiteralPath 'README.md', 'LICENSE' -Destination $bundle
     Copy-Item -LiteralPath 'docs' -Destination $bundle -Recurse
     $bundleScripts = (New-Item -ItemType Directory -Path (Join-Path $bundle 'scripts')).FullName
-    Copy-Item -LiteralPath 'scripts/Get-GccDiagnostics.ps1', 'scripts/Import-GccComponents.ps1', 'scripts/Install-OpenGCC.ps1' -Destination $bundleScripts
+    Copy-Item -LiteralPath 'scripts/Test-OpenGccIdentity.ps1', 'scripts/Get-GccDiagnostics.ps1', 'scripts/Import-GccComponents.ps1', 'scripts/Install-OpenGCC.ps1' -Destination $bundleScripts
 
     $extractorVersion = '26.06'
     $extractorArchive = if ($SevenZipArchive) {

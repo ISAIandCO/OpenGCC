@@ -29,13 +29,35 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: rustup show active-toolchain
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.101
       - run: dotnet --version
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Discover Rust tests
+        shell: pwsh
+        run: |
+          $tests = cargo test --locked -- --list
+          if ($LASTEXITCODE -ne 0 -or @($tests -match ': test$').Count -lt 35) { throw 'Missing Rust test cases' }
+          $tests
       - run: cargo test --locked
+      - name: Windows identity and firmware exclusions
+        run: ./tests/Test-OpenGccIdentity.ps1
+      - name: Battery units and trend windows
+        run: dotnet run --project tests/BatteryAnalysis -c Release
+      - name: Inventory replay, PCI identity and privacy
+        run: dotnet run --project tests/InventoryReplay -c Release -- self-test
+      - name: Scenario preflight and rule timing
+        run: dotnet run --project tests/Rules -c Release
       - name: Build and smoke-test the WinUI bundle
         shell: pwsh
         run: .\scripts\Build-OpenGCC.ps1 -SmokeTest
+      - name: Inspect archive, versions and isolated startup from the extracted ZIP
+        shell: pwsh
+        run: ./tests/Test-Package.ps1
       - name: Verify identical Rust binaries from independent build directories
         shell: pwsh
         run: |
@@ -76,6 +98,9 @@ jobs:
             }
           }
           if (Test-Path -LiteralPath $app) { throw 'Installed program still exists after uninstall.' }
+      - name: Rehearse service upgrade, recovery and independent removal in clean CI
+        shell: pwsh
+        run: ./tests/Test-MsiUpgrade.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: OpenGCC-windows-x64
@@ -86,11 +111,7 @@ jobs:
 
   release:
     needs: build
-    if: >-
-      ${{ startsWith(github.ref, 'refs/tags/v') ||
-          (github.ref == 'refs/heads/main' && inputs.publish_preview) ||
-          (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-           contains(github.event.head_commit.message, '[release-preview]')) }}
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_preview
     runs-on: windows-2022
     permissions:
       contents: write
@@ -110,8 +131,9 @@ jobs:
           $version = ($project.packages | Where-Object name -eq 'opengcc').version
           if (!$version) { throw 'Cargo package version is missing.' }
           $tag = "v$version"
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) {
-            throw "Tag must match Cargo.toml ($tag)."
-          }
-          gh release create $tag dist/OpenGCC-windows-x64.zip dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "OpenGCC $version Preview" --notes "Windows x64 WinUI 3 preview with portable launch and per-user installation. See README and the compatibility matrix for SE4 hardware verification status."
+          $head = gh api "repos/$env:GITHUB_REPOSITORY/commits/main" --jq .sha
+          if ($LASTEXITCODE -or $head -ne $env:GITHUB_SHA) { throw 'main has moved' }
+          $state = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/windows.yml/runs?event=push&branch=main&head_sha=$head" --jq '.workflow_runs[0].conclusion'
+          if ($LASTEXITCODE -or $state -ne 'success') { throw 'Missing successful main verification' }
+          gh release create $tag dist/OpenGCC-windows-x64.zip dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "OpenGCC $version Preview" --notes-file docs/preview.md
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

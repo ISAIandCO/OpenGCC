@@ -26,7 +26,7 @@ internal sealed class Backend
             StandardInputEncoding = new UTF8Encoding(false),
             StandardOutputEncoding = Encoding.UTF8
         };
-        start.ArgumentList.Add("--bridge");
+        start.ArgumentList.Add("--bridge-v3");
         if (smoke) start.ArgumentList.Add("--smoke-test");
         process = Process.Start(start) ?? throw new InvalidOperationException("Hardware backend did not start.");
         _ = ReadAsync(process);

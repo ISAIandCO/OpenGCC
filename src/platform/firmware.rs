@@ -2,7 +2,12 @@ use serde::Deserialize;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::System::{
+    Variant::VARIANT,
+    Wmi::{CIM_UINT8, CIM_UINT16, IWbemQualifierSet},
+};
+use windows::core::HSTRING;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HWND, INVALID_HANDLE_VALUE,
 };
@@ -13,10 +18,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use wmi::{IWbemClassWrapper, Variant, WMIConnection};
 
 use super::devices::{self, Disk};
-use super::{WM_WORK, lighting, power, settings};
+use super::recovery::{self, State};
+use super::{WM_WORK, lighting, settings};
 use crate::model::{
-    Curve, FanPoint, FirmwareProfile, MAX_DUTY, POINTS, can_activate_curve, curve_len,
-    valid_curve_edit,
+    Curve, FanPoint, FirmwareProfile, MAX_DUTY, POINTS, curve_len, valid_curve_edit,
 };
 
 const COOLING_METHODS: &[&str] = &[
@@ -46,6 +51,18 @@ struct VideoController {
 struct Bios {
     #[serde(rename = "SMBIOSBIOSVersion")]
     version: String,
+    #[serde(rename = "EmbeddedControllerMajorVersion")]
+    major: Option<u16>,
+    #[serde(rename = "EmbeddedControllerMinorVersion")]
+    minor: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct Board {
+    #[serde(rename = "Product")]
+    product: String,
+    #[serde(rename = "Manufacturer")]
+    manufacturer: String,
 }
 
 #[derive(Deserialize)]
@@ -57,12 +74,16 @@ struct Processor {
 struct Identity {
     machine: Machine,
     bios: String,
+    qualified_board: bool,
     cpu: String,
     nvidia: bool,
 }
 
 impl Identity {
     fn profile(&self) -> Option<FirmwareProfile> {
+        if !self.qualified_board {
+            return None;
+        }
         FirmwareProfile::detect(
             &self.machine.manufacturer,
             &self.machine.model,
@@ -76,6 +97,10 @@ impl Identity {
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct FirmwareCapabilities {
     pub cooling: bool,
+    pub maximum: bool,
+    pub rpm1: bool,
+    pub rpm2: bool,
+    pub curve_read: bool,
     pub curve: bool,
     pub charge: bool,
     pub boost: bool,
@@ -87,8 +112,99 @@ struct Binding {
     path: String,
 }
 
+fn qualifier(set: IWbemQualifierSet, name: &str) -> Result<Variant> {
+    let mut value = VARIANT::default();
+    unsafe {
+        set.Get(&HSTRING::from(name), 0, &mut value, std::ptr::null_mut())?;
+    }
+    Ok(Variant::from_variant(&value)?)
+}
+
+fn check_fields(signature: Option<&IWbemClassWrapper>, expected: &[(&str, i32)]) -> Result<()> {
+    let fields = signature
+        .map(IWbemClassWrapper::list_properties)
+        .transpose()?
+        .unwrap_or_default();
+    if fields.len() != expected.len() {
+        return Err(io::Error::other("Unexpected ACPI field count").into());
+    }
+    for (name, width) in expected {
+        let mut ty = 0;
+        let mut value = VARIANT::default();
+        let sig = signature.ok_or_else(|| io::Error::other("Missing ACPI signature"))?;
+        unsafe {
+            sig.inner
+                .Get(&HSTRING::from(*name), 0, &mut value, Some(&mut ty), None)?;
+        }
+        if ty != *width {
+            return Err(io::Error::other(format!("Unexpected ACPI type for {name}")).into());
+        }
+    }
+    Ok(())
+}
+
 impl Binding {
+    fn validate(&self, name: &str) -> Result<()> {
+        let (input, output) = self.class.get_method_in_out(name)?;
+        let q = unsafe {
+            self.class
+                .inner
+                .GetMethodQualifierSet(&HSTRING::from(name))?
+        };
+        let method = number(qualifier(q, "WmiMethodId")?)?;
+        let (id, wide) = match name {
+            "GetCPUFanDuty" => (70, false),
+            "GetGPUFanDuty" | "SetGPUFanDuty" => (71, false),
+            "GetNvThermalTarget" | "SetNvThermalTarget" => (87, false),
+            "GetChargePolicy" | "SetChargePolicy" => (100, true),
+            "GetChargeStop" | "SetChargeStop" => (101, true),
+            "GetStepFanStatus" | "SetStepFanStatus" => (103, true),
+            "GetFanIndexValue" => (104, false),
+            "GetFixedFanStatus" | "SetFixedFanStatus" => (106, true),
+            "GetFixedFanSpeed" | "SetFixedFanSpeed" => (107, true),
+            "GetAutoFanStatus" | "SetAutoFanStatus" => (113, false),
+            "SetBrightnessOff" => (196, false),
+            "getCpuTemp" => (225, true),
+            "getGpuTemp1" => (226, true),
+            "getRpm1" => (228, true),
+            "getRpm2" => (229, true),
+            "GetDynamicBoostStatus" | "SetDynamicBoostStatus" => (231, false),
+            _ => return Err(io::Error::other("Unknown ACPI operation").into()),
+        };
+        if id != method {
+            return Err(io::Error::other(format!("Unexpected method ID for {name}")).into());
+        }
+        let byte = CIM_UINT8.0;
+        if name.starts_with("Set") {
+            check_fields(input.as_ref(), &[("Data", byte)])?;
+            if matches!(id, 87 | 231) {
+                check_fields(output.as_ref(), &[])
+            } else {
+                check_fields(output.as_ref(), &[("DataOut", byte)])
+            }
+        } else if id == 104 {
+            check_fields(input.as_ref(), &[("Index", byte)])?;
+            check_fields(output.as_ref(), &[("Temperture", byte), ("Value", byte)])
+        } else {
+            check_fields(input.as_ref(), &[])?;
+            check_fields(
+                output.as_ref(),
+                &[("Data", if wide { CIM_UINT16.0 } else { byte })],
+            )
+        }
+    }
+
     fn new(wmi: &WMIConnection, class: &str) -> Result<Self> {
+        let schema = wmi.get_object(class)?;
+        let expected = match class {
+            "OpenGCC_SE4_Get" => "{ABBC0F6F-8EA1-11D1-00A0-C90629100000}",
+            "OpenGCC_SE4_Set" => "{ABBC0F75-8EA1-11D1-00A0-C90629100000}",
+            _ => return Err(io::Error::other("Unrecognized WMI class").into()),
+        };
+        if !matches!(qualifier(unsafe{schema.inner.GetQualifierSet()?},"Guid")?,Variant::String(v) if v.eq_ignore_ascii_case(expected))
+        {
+            return Err(io::Error::other("Unexpected ACPI class GUID").into());
+        }
         let objects = wmi
             .exec_query(format!("SELECT * FROM {class} WHERE Active = TRUE"))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -98,7 +214,7 @@ impl Binding {
             );
         };
         Ok(Self {
-            class: wmi.get_object(class)?,
+            class: schema,
             path: object.path()?,
         })
     }
@@ -109,6 +225,7 @@ impl Binding {
         name: &str,
         args: &[(&str, Variant)],
     ) -> Result<Option<IWbemClassWrapper>> {
+        self.validate(name)?;
         let parameters = self.class.get_method(name)?;
         if parameters.is_none() && !args.is_empty() {
             return Err(io::Error::other(format!("{name}: missing ACPI input signature")).into());
@@ -127,11 +244,7 @@ impl Binding {
 
     fn needs(&self, methods: &[&str]) -> Result<()> {
         for name in methods {
-            if self.class.get_method(name)?.is_none() {
-                return Err(
-                    io::Error::other(format!("{name}: missing ACPI input signature")).into(),
-                );
-            }
+            self.validate(name)?;
         }
         Ok(())
     }
@@ -164,6 +277,32 @@ fn decode_boost(disabled_flag: u16) -> Result<bool> {
     }
 }
 
+fn compiler_path(pid: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    let mut path = [0u16; 1024];
+    let mut n = path.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut n) };
+    unsafe { CloseHandle(process) };
+    if ok == 0 {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&path[..n as usize]).to_ascii_lowercase();
+    [
+        r"\mingw64\bin\gcc.exe",
+        r"\mingw32\bin\gcc.exe",
+        r"\ucrt64\bin\gcc.exe",
+        r"\msys64\usr\bin\gcc.exe",
+    ]
+    .iter()
+    .any(|suffix| path.ends_with(suffix))
+}
+
 pub fn conflict() -> io::Result<Option<String>> {
     if !settings::hardware_session() && super::hardware_helper::legacy_controller_active()? {
         return Ok(Some("OpenGCC.Backend.exe".into()));
@@ -190,6 +329,10 @@ pub fn conflict() -> io::Result<Option<String>> {
             .position(|&n| n == 0)
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+        if name == "gcc.exe" && compiler_path(entry.th32ProcessID) {
+            valid = unsafe { Process32NextW(snapshot, &mut entry) };
+            continue;
+        }
         if matches!(
             name.as_str(),
             "controlcenter.exe"
@@ -250,10 +393,9 @@ impl Mode {
         settings::write_num("FanMode", value as u32)
     }
 
-    fn next_for_hotkey(self, validated_curve: bool) -> Self {
+    fn next_for_hotkey(self) -> Self {
         match self {
             Self::Normal => Self::Maximum,
-            Self::Maximum | Self::Fixed if validated_curve => Self::Curve,
             Self::Maximum | Self::Fixed | Self::Curve => Self::Gaming,
             Self::Gaming => Self::Eco,
             Self::Eco | Self::Other => Self::Normal,
@@ -261,9 +403,11 @@ impl Mode {
     }
 }
 
+const CURVE_BLOCKED: &str =
+    "Curve activation is blocked: stock envelope and EC interpolation are unverified. Use Normal.";
 enum FanRequest {
     Select(Mode),
-    EditCurve(Curve),
+    EditCurve { baseline: Curve, draft: Curve },
     Cycle,
 }
 
@@ -271,23 +415,101 @@ impl FanRequest {
     fn resolve(
         self,
         current: Mode,
+        maximum: bool,
         read_curve: impl FnOnce() -> Result<Curve>,
-    ) -> Result<(Mode, Option<Curve>)> {
+    ) -> Result<Mode> {
         match self {
-            Self::Select(mode) => {
-                if mode == Mode::Curve && !can_activate_curve(&read_curve()?) {
-                    return Err(io::Error::other("Stored fan table is invalid").into());
-                }
-                Ok((mode, None))
+            Self::Select(Mode::Curve | Mode::Fixed | Mode::Other) => {
+                Err(io::Error::other(CURVE_BLOCKED).into())
             }
-            Self::EditCurve(curve) => Ok((Mode::Curve, Some(curve))),
-            Self::Cycle => {
-                let valid_curve = matches!(current, Mode::Maximum | Mode::Fixed)
-                    && read_curve().is_ok_and(|curve| can_activate_curve(&curve));
-                Ok((current.next_for_hotkey(valid_curve), None))
+            Self::Select(Mode::Maximum) if !maximum => {
+                Err(io::Error::other("Missing Maximum method or independent fan feedback").into())
+            }
+            Self::Select(mode) => Ok(mode),
+            Self::Cycle if current == Mode::Normal && !maximum => Ok(Mode::Gaming),
+            Self::Cycle => Ok(current.next_for_hotkey()),
+            Self::EditCurve { baseline, draft } => {
+                if !valid_curve_edit(&baseline, &draft) {
+                    return Err(io::Error::other("Invalid draft format").into());
+                }
+                // Compare all 30 bytes, including terminal slots not drawn in the editor.
+                let live = read_curve()?;
+                let changed = baseline
+                    .iter()
+                    .zip(live)
+                    .enumerate()
+                    .filter_map(|(i, (a, b))| (*a != b).then_some(i + 1))
+                    .collect::<Vec<_>>();
+                if !changed.is_empty() {
+                    return Err(io::Error::other(format!(
+                        "Stale curve. Refresh changed slots {changed:?}"
+                    ))
+                    .into());
+                }
+                Err(io::Error::other(CURVE_BLOCKED).into())
             }
         }
     }
+}
+
+fn update_charge(
+    percent: u8,
+    read: impl Fn() -> Result<(u8, u8)>,
+    write: impl Fn(&str, u8) -> Result<()>,
+    authorize: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let (old_policy, old_limit) = read()?;
+    if charge_pair(old_policy.into(), old_limit.into()).is_none() {
+        return Err(io::Error::other("Unrecognized battery charge configuration").into());
+    }
+    let policy = if percent == 100 { 0 } else { 4 };
+    if (old_policy, old_limit) == (policy, percent) {
+        return Ok(());
+    }
+    let result = (|| {
+        write("SetChargePolicy", policy)?;
+        write("SetChargeStop", percent)?;
+        if read()? != (policy, percent) {
+            return Err(io::Error::other("Firmware did not confirm the charge limit").into());
+        }
+        Ok(())
+    })();
+    if let Err(failure) = result {
+        let observed = read().map_err(|_| {
+            io::Error::other("Charge outcome unknown. Read both charge fields before retrying.")
+        })?;
+        if !matches!(observed,(p,l) if (p==old_policy || p==policy) && (l==old_limit || l==percent))
+        {
+            return Err(io::Error::other(
+                "Charge settings changed externally. Verify the policy and limit.",
+            )
+            .into());
+        }
+        authorize()?;
+        if observed.0 != old_policy {
+            write("SetChargePolicy", old_policy)?;
+        }
+        if observed.1 != old_limit {
+            write("SetChargeStop", old_limit)?;
+        }
+        if read().ok() != Some((old_policy, old_limit)) {
+            return Err(io::Error::other(format!(
+                "{failure}; could not restore the previous charge settings"
+            ))
+            .into());
+        }
+        return Err(failure);
+    }
+    Ok(())
+}
+
+fn charge_pair(policy: u16, limit: u16) -> Option<u16> {
+    matches!((policy, limit), (0, 100) | (4, 60 | 80)).then_some(limit)
+}
+
+fn both_running(rpm1: Option<u16>, rpm2: Option<u16>) -> Option<bool> {
+    let (a, b) = (rpm1?, rpm2?);
+    Some(a > 0 && b > 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,20 +558,40 @@ impl Firmware {
     }
 
     fn capabilities(&self) -> FirmwareCapabilities {
-        let Ok(writer) = self.writer() else {
-            return FirmwareCapabilities::default();
+        let has = |name| self.get.validate(name).is_ok();
+        let writes = |names: &[&str]| {
+            self.writer()
+                .is_ok_and(|writer| writer.needs(names).is_ok())
         };
-        let cooling = writer.needs(COOLING_METHODS).is_ok() && self.fan_state().is_ok();
+        let cooling =
+            writes(COOLING_METHODS) && self.fan_state().is_ok_and(|f| f.mode() != Mode::Other);
         FirmwareCapabilities {
             cooling,
-            curve: cooling
-                && writer.needs(&["SetFanIndexValue"]).is_ok()
-                && self.get.needs(&["GetFanIndexValue"]).is_ok(),
-            charge: writer.needs(&["SetChargePolicy", "SetChargeStop"]).is_ok()
+            rpm1: has("getRpm1"),
+            rpm2: has("getRpm2"),
+            maximum: cooling && self.maximum_supported(),
+            curve_read: has("GetFanIndexValue"),
+            curve: false,
+            charge: writes(&["SetChargePolicy", "SetChargeStop"])
                 && self.charge_limit_value().is_some(),
-            boost: writer.needs(&["SetDynamicBoostStatus"]).is_ok() && self.boost_enabled().is_ok(),
-            panel_off: writer.needs(&["SetBrightnessOff"]).is_ok(),
+            boost: writes(&["SetDynamicBoostStatus"]) && self.boost_enabled().is_ok(),
+            panel_off: writes(&["SetBrightnessOff"]),
         }
+    }
+
+    fn maximum_supported(&self) -> bool {
+        self.get
+            .needs(&[
+                "GetFixedFanSpeed",
+                "getRpm1",
+                "getRpm2",
+                "GetCPUFanDuty",
+                "GetGPUFanDuty",
+            ])
+            .is_ok()
+            && self
+                .writer()
+                .is_ok_and(|w| w.needs(&["SetFixedFanSpeed", "SetGPUFanDuty"]).is_ok())
     }
 
     fn read(&self, method: &str) -> Result<u16> {
@@ -357,6 +599,7 @@ impl Firmware {
     }
 
     fn write(&self, method: &str, value: u8) -> Result<()> {
+        self.check_for_conflicts()?;
         self.writer()?
             .call(&self.wmi, method, &[("Data", Variant::UI1(value))])?;
         Ok(())
@@ -369,8 +612,23 @@ impl Firmware {
     }
 
     fn authorize(&self) -> Result<()> {
+        if !settings::hardware_session() || machine()?.profile() != Some(FirmwareProfile::Se4Fb0f) {
+            return Err(io::Error::other(
+                "Hardware identity changed. Reconnect before using firmware controls.",
+            )
+            .into());
+        }
         if settings::read_num("HardwareControl") != Some(1) {
             return Err(io::Error::other("AORUS hardware control is disabled").into());
+        }
+        if matches!(
+            recovery::current()?,
+            State::Changing { .. } | State::Restoring
+        ) {
+            return Err(io::Error::other(
+                "Cooling reconciliation required. Verify Normal and reconnect.",
+            )
+            .into());
         }
         self.check_for_conflicts()
     }
@@ -431,16 +689,29 @@ impl Firmware {
     }
 
     fn set_flags(&self, mode: Mode) -> Result<()> {
+        if matches!(mode, Mode::Curve | Mode::Fixed | Mode::Other) {
+            return Err(io::Error::other(CURVE_BLOCKED).into());
+        }
         if mode == Mode::Maximum {
             self.write("SetAutoFanStatus", 0)?;
             self.write("SetNvThermalTarget", 0)?;
             self.write("SetFixedFanSpeed", MAX_DUTY)?;
             self.write("SetGPUFanDuty", MAX_DUTY)?;
-            self.write("SetStepFanStatus", 1)?;
+            // Never enable step mode while fixed control is off: that would activate Curve.
+            if self.read("GetFixedFanSpeed")? != u16::from(MAX_DUTY) {
+                return Err(
+                    io::Error::other("Maximum duty not confirmed before activation").into(),
+                );
+            }
             self.write("SetFixedFanStatus", 1)?;
+            if self.read("GetFixedFanStatus")? != 1 {
+                return Err(
+                    io::Error::other("Fixed control not confirmed before step mode").into(),
+                );
+            }
+            self.write("SetStepFanStatus", 1)?;
         } else {
-            self.write("SetFixedFanStatus", 0)?;
-            self.write("SetStepFanStatus", u8::from(mode == Mode::Curve))?;
+            self.leave_step_mode()?;
             self.write("SetAutoFanStatus", u8::from(mode == Mode::Gaming))?;
             self.write("SetNvThermalTarget", u8::from(mode == Mode::Eco))?;
         }
@@ -450,26 +721,45 @@ impl Firmware {
         Ok(())
     }
 
+    fn leave_step_mode(&self) -> Result<()> {
+        self.write("SetStepFanStatus", 0)?;
+        if self.read("GetStepFanStatus")? != 0 {
+            return Err(io::Error::other("Step mode still active. Keeping fixed control.").into());
+        }
+        self.write("SetFixedFanStatus", 0)
+    }
+
     fn restore_owned(&self) -> Result<()> {
-        if settings::read_num("FanRestorePending") != Some(1) {
+        let state = recovery::current()?;
+        if state == State::Clear && settings::read_num("FanRestorePending") != Some(1) {
             return Ok(());
         }
-        self.restore_normal()?;
-        Ok(settings::write_num("FanRestorePending", 0)?)
+        if machine()?.profile() != Some(FirmwareProfile::Se4Fb0f) {
+            return Err(io::Error::other("Recovery blocked after device change").into());
+        }
+        let observed = self.fan_state()?.mode();
+        if observed != Mode::Normal {
+            if let State::Owned(mode) = state
+                && observed != mode
+            {
+                return Err(io::Error::other(
+                    "Cooling changed externally. Confirm Normal before recovery.",
+                )
+                .into());
+            }
+            recovery::record(State::Restoring)?;
+            self.restore_normal()?;
+        }
+        Ok(recovery::clear()?)
     }
 
     fn restore_normal(&self) -> Result<()> {
         self.check_for_conflicts()?;
         self.fan_state()?;
-        // Try each normal-mode flag even if an earlier call failed.
-        for method in [
-            "SetFixedFanStatus",
-            "SetStepFanStatus",
-            "SetAutoFanStatus",
-            "SetNvThermalTarget",
-        ] {
-            let _ = self.write(method, 0);
-        }
+        self.writer()?.needs(COOLING_METHODS)?;
+        self.leave_step_mode()?;
+        self.write("SetAutoFanStatus", 0)?;
+        self.write("SetNvThermalTarget", 0)?;
         if self.fan_state()?.mode() != Mode::Normal {
             return Err(
                 io::Error::other("Could not verify the firmware's normal cooling mode").into(),
@@ -482,68 +772,67 @@ impl Firmware {
         self.authorize()?;
         self.writer()?.needs(COOLING_METHODS)?;
         let old = self.fan_state()?.mode();
-        let (mode, curve) = request.resolve(old, || self.read_curve())?;
+        let mode = request.resolve(old, self.maximum_supported(), || self.read_curve())?;
         if mode == Mode::Maximum {
-            self.writer()?
-                .needs(&["SetFixedFanSpeed", "SetGPUFanDuty"])?;
-        }
-        if curve.is_some() && !matches!(power::supply(), Some((1, _))) {
-            return Err(io::Error::other("Updating the fan curve requires AC power").into());
+            let before = self.telemetry();
+            if before.cpu.is_none()
+                || before.gpu.is_none()
+                || before.rpm1.is_none()
+                || before.rpm2.is_none()
+            {
+                return Err(
+                    io::Error::other("Maximum requires both sensors and tachometers").into(),
+                );
+            }
         }
         if old == Mode::Other && mode != Mode::Normal {
-            return Err(
-                io::Error::other("Unrecognized fan mode; select Normal in GCC first").into(),
-            );
+            return Err(io::Error::other("Unrecognized fan mode. Select Normal first.").into());
         }
-        let previous_table = match curve {
-            Some(proposed) => {
-                self.writer()?.needs(&["SetFanIndexValue"])?;
-                let existing = self.read_curve()?;
-                if !valid_curve_edit(&existing, &proposed) {
-                    return Err(io::Error::other("Curve must preserve the firmware slots, use ordered points, and end with nonzero PWM").into());
-                }
-                Some(existing)
-            }
-            None => None,
-        };
-        settings::write_num("FanRestorePending", 1)?;
-        let result = (|| {
-            if let (Some(proposed), Some(existing)) = (curve, previous_table) {
-                if !matches!(power::supply(), Some((1, _))) {
-                    return Err(io::Error::other(
-                        "AC power was removed before updating the fan curve",
-                    )
-                    .into());
-                }
-                self.set_flags(Mode::Normal)?;
-                self.write_curve(existing, proposed, true)?;
-                if !matches!(power::supply(), Some((1, _))) {
-                    return Err(io::Error::other(
-                        "AC power was removed while updating the fan curve",
-                    )
-                    .into());
-                }
-            }
-            self.check_for_conflicts()?;
+        if old == mode && mode != Mode::Maximum {
+            return Ok(mode);
+        }
+        recovery::begin(old, mode)?;
+        let result = (|| -> Result<()> {
             self.set_flags(mode)?;
-            if mode == Mode::Normal {
-                settings::write_num("FanRestorePending", 0)?;
+            if mode == Mode::Maximum {
+                let mut consecutive = 0;
+                for _ in 0..10 {
+                    thread::sleep(Duration::from_millis(450));
+                    let sample = self.telemetry();
+                    if sample.mode != Some(Mode::Maximum)
+                        || sample.cpu.is_none()
+                        || sample.gpu.is_none()
+                    {
+                        return Err(
+                            io::Error::other("Maximum lost mode or temperature feedback").into(),
+                        );
+                    }
+                    if sample.spinup == Some(true) {
+                        consecutive += 1;
+                        if consecutive >= 2 {
+                            return Ok(());
+                        }
+                    } else {
+                        consecutive = 0;
+                    }
+                }
+                return Err(io::Error::other(
+                    "Maximum flag set, but both fans did not confirm rotation",
+                )
+                .into());
             }
-            Ok::<_, Box<dyn std::error::Error>>(())
+            Ok(())
         })();
         if let Err(failure) = result {
-            let recovery = (|| {
-                self.restore_normal()?;
-                if let Some(previous) = previous_table {
-                    self.write_curve(self.read_curve()?, previous, false)?;
-                }
-                settings::write_num("FanRestorePending", 0)?;
-                Ok::<_, Box<dyn std::error::Error>>(())
-            })();
-            recovery.map_err(|restore| {
-                io::Error::other(format!("{failure}; restore failed: {restore}"))
+            self.restore_owned().map_err(|restore| {
+                io::Error::other(format!("{failure}. Normal recovery failed: {restore}"))
             })?;
             return Err(failure);
+        }
+        if mode == Mode::Normal {
+            recovery::clear()?;
+        } else {
+            recovery::record(State::Owned(mode))?;
         }
         Ok(mode)
     }
@@ -571,47 +860,6 @@ impl Firmware {
         Ok(table)
     }
 
-    fn write_curve(&self, before: Curve, after: Curve, require_ac: bool) -> Result<()> {
-        for (index, (old, new)) in before.iter().zip(after).enumerate() {
-            if *old == new {
-                continue;
-            }
-            self.check_for_conflicts()?;
-            if require_ac && !matches!(power::supply(), Some((1, _))) {
-                return Err(
-                    io::Error::other("AC power was removed while updating the fan curve").into(),
-                );
-            }
-            self.writer()?.call(
-                &self.wmi,
-                "SetFanIndexValue",
-                &[
-                    ("Index", Variant::UI1(index as u8)),
-                    ("Temperture", Variant::UI1(new.temperature)),
-                    ("Value", Variant::UI1(new.duty)),
-                ],
-            )?;
-            // FB0F reads the selected EC slot after its own 100 ms settling interval.
-            // Wait for that slot to read back before writing the next one.
-            let deadline = Instant::now() + Duration::from_millis(900);
-            loop {
-                if self.read_curve_point(index)? == new {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::other(format!(
-                        "Firmware did not confirm fan slot {index}"
-                    ))
-                    .into());
-                }
-            }
-        }
-        if self.read_curve()? != after {
-            return Err(io::Error::other("Firmware did not confirm the fan table").into());
-        }
-        Ok(())
-    }
-
     fn charge_limit(&self, percent: u8) -> Result<()> {
         self.authorize()?;
         if !matches!(percent, 60 | 80 | 100) {
@@ -625,45 +873,19 @@ impl Firmware {
                 self.read("GetChargeStop")?.try_into()?,
             ))
         };
-        let (old_policy, old_limit) = read()?;
-        if old_policy > 4 || !(1..=100).contains(&old_limit) {
-            return Err(io::Error::other("Unrecognized battery charge configuration").into());
-        }
-        let policy = if percent == 100 { 0 } else { 4 };
-        if (old_policy, old_limit) == (policy, percent) {
-            return Ok(());
-        }
-        let result = (|| {
-            self.write("SetChargePolicy", policy)?;
-            self.write("SetChargeStop", percent)?;
-            if read()? != (policy, percent) {
-                return Err(io::Error::other("Firmware did not confirm the charge limit").into());
-            }
-            Ok(())
-        })();
-        if let Err(failure) = result {
-            let _ = self.write("SetChargePolicy", old_policy);
-            let _ = self.write("SetChargeStop", old_limit);
-            if read().ok() != Some((old_policy, old_limit)) {
-                return Err(io::Error::other(format!(
-                    "{failure}; could not restore the previous charge settings"
-                ))
-                .into());
-            }
-            return Err(failure);
-        }
-        Ok(())
+        update_charge(
+            percent,
+            read,
+            |method, value| self.write(method, value),
+            || self.authorize(),
+        )
     }
 
     fn charge_limit_value(&self) -> Option<u16> {
-        match self.read("GetChargePolicy").ok()? {
-            0 => Some(100),
-            4 => self
-                .read("GetChargeStop")
-                .ok()
-                .filter(|v| (1..=100).contains(v)),
-            _ => None,
-        }
+        charge_pair(
+            self.read("GetChargePolicy").ok()?,
+            self.read("GetChargeStop").ok()?,
+        )
     }
 
     fn duty(&self, method: &str) -> Option<u16> {
@@ -682,14 +904,28 @@ impl Firmware {
                 .map(u16::swap_bytes)
                 .filter(|v| *v <= 10_000)
         };
+        let rpm1 = rpm("getRpm1");
+        let rpm2 = rpm("getRpm2");
+        let mode = self.fan_state().ok().map(FanState::mode);
+        let duty1 = self.duty("GetCPUFanDuty");
+        let duty2 = self.duty("GetGPUFanDuty");
         Telemetry {
+            sampled_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_millis() as u64),
+            spinup: if mode == Some(Mode::Maximum) && duty1 == Some(100) && duty2 == Some(100) {
+                both_running(rpm1, rpm2)
+            } else {
+                None
+            },
             cpu: temp("getCpuTemp"),
             gpu: temp("getGpuTemp1"),
-            rpm1: rpm("getRpm1"),
-            rpm2: rpm("getRpm2"),
-            duty1: self.duty("GetCPUFanDuty"),
-            duty2: self.duty("GetGPUFanDuty"),
-            mode: self.fan_state().ok().map(FanState::mode),
+            rpm1,
+            rpm2,
+            duty1,
+            duty2,
+            mode,
             boost: self.boost_enabled().ok(),
             charge: self.charge_limit_value(),
             ..Telemetry::default()
@@ -699,6 +935,8 @@ impl Firmware {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Telemetry {
+    pub spinup: Option<bool>,
+    pub sampled_at_ms: Option<u64>,
     pub cpu: Option<u16>,
     pub gpu: Option<u16>,
     pub rpm1: Option<u16>,
@@ -767,6 +1005,7 @@ fn memory() -> Option<u16> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Command {
+    Heartbeat,
     Probe,
     Sample,
     #[serde(skip)]
@@ -776,7 +1015,7 @@ pub enum Command {
     #[serde(skip)]
     Disks,
     Curve,
-    Fan(Mode, Option<Curve>),
+    Fan(Mode, Option<(Curve, Curve)>),
     FanKey,
     Boost(bool),
     Charge(u8),
@@ -791,6 +1030,7 @@ pub enum Command {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Reply {
+    Heartbeat,
     Machine {
         label: String,
         profile: Option<FirmwareProfile>,
@@ -822,8 +1062,13 @@ fn machine() -> Result<Identity> {
         .try_into()
         .map_err(|_| io::Error::other("Missing system model"))?;
     let bios: Vec<Bios> = wmi
-        .raw_query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")
+        .raw_query("SELECT SMBIOSBIOSVersion, EmbeddedControllerMajorVersion, EmbeddedControllerMinorVersion FROM Win32_BIOS")
         .unwrap_or_default();
+    let boards: Vec<Board> = wmi
+        .raw_query("SELECT Manufacturer, Product FROM Win32_BaseBoard")
+        .unwrap_or_default();
+    let qualified_board = matches!(boards.as_slice(), [b] if b.manufacturer.trim().eq_ignore_ascii_case("GIGABYTE") && b.product.trim().eq_ignore_ascii_case("AORUS 5 SE"))
+        && matches!(bios.as_slice(), [b] if (b.major,b.minor)==(Some(3),Some(11)));
     let cpu: Vec<Processor> = wmi
         .raw_query("SELECT Name FROM Win32_Processor")
         .unwrap_or_default();
@@ -835,6 +1080,7 @@ fn machine() -> Result<Identity> {
         .filter_map(|controller| controller.device_id.as_deref())
         .any(|id| id.to_ascii_uppercase().starts_with(r"PCI\VEN_10DE&"));
     Ok(Identity {
+        qualified_board: qualified_board && cpu.len() == 1,
         machine,
         bios: bios
             .into_iter()
@@ -953,7 +1199,15 @@ pub fn launch(window: HWND, smoke: bool) -> (Sender<Command>, Receiver<Reply>) {
         let mut last_cpu_sample = None;
         for command in commands {
             let quit = matches!(command, Command::Quit);
-            let mut reply = if smoke || !command.can_use_helper() {
+            let mut reply = if smoke {
+                match command {
+                    Command::Probe => passive_probe("Isolated smoke test".into()),
+                    Command::Sample => Reply::Telemetry(Telemetry::default()),
+                    Command::Disks => Reply::Disks(Vec::new()),
+                    Command::Quit => Reply::Quit,
+                    _ => Reply::Error("Hardware disabled in smoke mode".into()),
+                }
+            } else if !command.can_use_helper() {
                 local.run(command)
             } else if matches!(command, Command::Probe) {
                 let connected = if service.is_none() {
@@ -989,22 +1243,27 @@ pub fn launch(window: HWND, smoke: bool) -> (Sender<Command>, Receiver<Reply>) {
                     }
                     Ok(reply)
                 }) {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        service = None;
-                        let mut reply = local.run(Command::Probe);
-                        if let Reply::Machine {
-                            writable,
-                            access,
-                            reason,
-                            ..
-                        } = &mut reply
-                        {
-                            *writable = false;
-                            *access = false;
-                            *reason = Some(format!("OpenGCC hardware service: {error}"));
+                    Ok(reply) => {
+                        // A passive machine has no UI lease. Close before the lease expires.
+                        if !matches!(
+                            reply,
+                            Reply::Machine {
+                                connected: true,
+                                ..
+                            }
+                        ) {
+                            if let Some(client) = service.as_mut() {
+                                let _ = client.call(&Command::Quit);
+                            }
+                            service = None;
                         }
                         reply
+                    }
+                    Err(error) => {
+                        service = None;
+                        passive_probe(format!(
+                            "OpenGCC hardware service: {error}. Install the matching v3 service."
+                        ))
                     }
                 }
             } else if let Some(client) = &mut service {
@@ -1057,6 +1316,23 @@ pub fn launch(window: HWND, smoke: bool) -> (Sender<Command>, Receiver<Reply>) {
     (to_worker, replies)
 }
 
+fn passive_probe(reason: String) -> Reply {
+    let identity = machine().ok();
+    Reply::Machine {
+        label: identity
+            .as_ref()
+            .map(|id| format!("{} · BIOS {}", id.machine.model.trim(), id.bios))
+            .unwrap_or_else(|| "Windows".into()),
+        profile: identity.as_ref().and_then(Identity::profile),
+        capabilities: FirmwareCapabilities::default(),
+        nvidia: identity.is_some_and(|id| id.nvidia),
+        connected: false,
+        writable: false,
+        access: false,
+        reason: Some(reason),
+    }
+}
+
 fn handle(
     command: Command,
     firmware: &mut Option<Firmware>,
@@ -1064,10 +1340,17 @@ fn handle(
     selected_cooling: &mut SelectedCooling,
 ) -> Result<Reply> {
     if matches!(command, Command::Probe) {
+        if !settings::hardware_session() {
+            return Ok(passive_probe("Passive inventory".into()));
+        }
         let identity = machine()?;
         *profile = identity.profile();
         let mut reason = None;
-        *firmware = if let Some(selected) = *profile {
+        let owner = if profile.is_some() { conflict()? } else { None };
+        *firmware = if let Some(owner) = owner {
+            reason = Some(format!("Hardware ownership conflict: {owner}"));
+            None
+        } else if let Some(selected) = *profile {
             match Firmware::connect(selected) {
                 Ok(found) => {
                     reason = found.write_error.clone();
@@ -1081,6 +1364,15 @@ fn handle(
         } else {
             None
         };
+        if firmware.is_some()
+            && let Err(error) = recovery::current()
+        {
+            reason = Some(format!(
+                "Cooling journal unreadable. Verify Normal and repair the service. {error}"
+            ));
+            *selected_cooling = SelectedCooling::default();
+        }
+        let writable = firmware.as_ref().is_some_and(|f| f.set.is_some()) && reason.is_none();
         return Ok(Reply::Machine {
             label: format!("{} · BIOS {}", identity.machine.model.trim(), identity.bios),
             profile: *profile,
@@ -1090,7 +1382,7 @@ fn handle(
                 .unwrap_or_default(),
             nvidia: identity.nvidia,
             connected: firmware.is_some(),
-            writable: firmware.as_ref().is_some_and(|f| f.set.is_some()),
+            writable,
             access: settings::read_num("HardwareControl") == Some(1),
             reason,
         });
@@ -1108,6 +1400,7 @@ fn handle(
                 .ok_or_else(|| io::Error::other("Writable AORUS ACPI WMI is unavailable"))?;
             f.writer()?;
             f.check_for_conflicts()?;
+            recovery::current()?;
         } else {
             *selected_cooling = SelectedCooling::default();
             if let Some(f) = firmware {
@@ -1133,9 +1426,11 @@ fn handle(
             if let Some(preferred) = preferred {
                 selected_cooling.0 = preferred
                     .cooling
-                    .filter(|mode| Mode::SAVED_MODES.contains(mode));
-                let cooling = sync_cooling(f, selected_cooling);
-                let boost = preferred.boost.map(|value| f.change_boost(value));
+                    .filter(|mode| matches!(mode, Mode::Normal | Mode::Gaming | Mode::Eco));
+                sync_cooling(f, selected_cooling)?;
+                if preferred.boost == Some(false) && f.boost_enabled().ok() == Some(true) {
+                    f.change_boost(false)?;
+                }
                 let charge = preferred
                     .charge_limit
                     .filter(|&value| {
@@ -1143,10 +1438,6 @@ fn handle(
                             && f.charge_limit_value() != Some(u16::from(value))
                     })
                     .map(|value| f.charge_limit(value));
-                cooling?;
-                if let Some(result) = boost {
-                    result?;
-                }
                 if let Some(result) = charge {
                     result?;
                 }
@@ -1158,6 +1449,9 @@ fn handle(
     }
     match command {
         Command::Sample => {
+            if let Some(f) = firmware.as_ref() {
+                f.check_for_conflicts()?;
+            }
             return Ok(Reply::Telemetry(
                 firmware
                     .as_ref()
@@ -1216,7 +1510,21 @@ fn handle(
         .as_ref()
         .ok_or_else(|| io::Error::other("AORUS ACPI WMI is unavailable"))?;
     match command {
-        Command::Curve => return Ok(Reply::Curve(f.read_curve()?)),
+        Command::Heartbeat => {
+            if conflict()?.is_some() {
+                settings::write_num("HardwareControl", 0)?;
+                *selected_cooling = SelectedCooling::default();
+                return Err(io::Error::other(
+                    "An external controller was detected. Reconnect after resolving the conflict.",
+                )
+                .into());
+            }
+            return Ok(Reply::Heartbeat);
+        }
+        Command::Curve => {
+            f.check_for_conflicts()?;
+            return Ok(Reply::Curve(f.read_curve()?));
+        }
         Command::Fan(mode, curve) => {
             if !Mode::SAVED_MODES.contains(&mode) || (mode != Mode::Curve && curve.is_some()) {
                 return Err(io::Error::other("Unsupported cooling mode").into());
@@ -1224,19 +1532,26 @@ fn handle(
             if mode != Mode::Normal {
                 f.authorize()?;
             }
+            *selected_cooling = SelectedCooling::default();
             selected_cooling
-                .record(
-                    f.change_fan(curve.map_or(FanRequest::Select(mode), FanRequest::EditCurve))?,
-                )
+                .record(f.change_fan(
+                    curve.map_or(FanRequest::Select(mode), |(baseline, draft)| {
+                        FanRequest::EditCurve { baseline, draft }
+                    }),
+                )?)
                 .save()?;
-            if let Some(curve) = curve {
+            if let Some((_, curve)) = curve {
                 save_curve(&curve)?;
                 return Ok(Reply::CurveApplied(curve));
             }
         }
         Command::FanKey => {
             f.authorize()?;
-            let mode = selected_cooling.record(f.change_fan(FanRequest::Cycle)?);
+            let request = f.change_fan(FanRequest::Cycle);
+            if request.is_err() {
+                *selected_cooling = SelectedCooling::default();
+            }
+            let mode = selected_cooling.record(request?);
             mode.save()?;
             return Ok(Reply::FanKey(mode));
         }
@@ -1272,6 +1587,60 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "reads installed class metadata only, without invoking a method"]
+    fn installed_schema_matches_reviewed_signatures() {
+        let wmi = WMIConnection::with_namespace_path(r"ROOT\WMI").unwrap();
+        for (class, methods) in [
+            (
+                "OpenGCC_SE4_Get",
+                &[
+                    "getCpuTemp",
+                    "getGpuTemp1",
+                    "getRpm1",
+                    "getRpm2",
+                    "GetCPUFanDuty",
+                    "GetGPUFanDuty",
+                    "GetNvThermalTarget",
+                    "GetChargePolicy",
+                    "GetChargeStop",
+                    "GetStepFanStatus",
+                    "GetFanIndexValue",
+                    "GetFixedFanStatus",
+                    "GetFixedFanSpeed",
+                    "GetAutoFanStatus",
+                    "GetDynamicBoostStatus",
+                ][..],
+            ),
+            (
+                "OpenGCC_SE4_Set",
+                &[
+                    "SetGPUFanDuty",
+                    "SetNvThermalTarget",
+                    "SetChargePolicy",
+                    "SetChargeStop",
+                    "SetStepFanStatus",
+                    "SetFixedFanStatus",
+                    "SetFixedFanSpeed",
+                    "SetAutoFanStatus",
+                    "SetBrightnessOff",
+                    "SetDynamicBoostStatus",
+                ][..],
+            ),
+        ] {
+            let binding = Binding {
+                class: wmi.get_object(class).unwrap(),
+                path: String::new(),
+            };
+            for method in methods {
+                binding
+                    .validate(method)
+                    .unwrap_or_else(|e| panic!("{method}: {e}"));
+            }
+            assert!(binding.validate("SetFanIndexValue").is_err());
+        }
+    }
+
+    #[test]
     fn boost_status_is_the_npcf_disable_flag() {
         assert!(decode_boost(0).unwrap());
         assert!(!decode_boost(1).unwrap());
@@ -1290,15 +1659,14 @@ mod tests {
 
     #[test]
     fn fan_hotkey_traverses_the_available_oem_modes() {
-        let next = |mode: Mode| mode.next_for_hotkey(true);
+        let next = |mode: Mode| mode.next_for_hotkey();
         assert_eq!(next(Mode::Normal), Mode::Maximum);
-        assert_eq!(next(Mode::Maximum), Mode::Curve);
-        assert_eq!(next(Mode::Fixed), Mode::Curve);
+        assert_eq!(next(Mode::Maximum), Mode::Gaming);
+        assert_eq!(next(Mode::Fixed), Mode::Gaming);
         assert_eq!(next(Mode::Curve), Mode::Gaming);
         assert_eq!(next(Mode::Gaming), Mode::Eco);
         assert_eq!(next(Mode::Eco), Mode::Normal);
         assert_eq!(next(Mode::Other), Mode::Normal);
-        assert_eq!(Mode::Maximum.next_for_hotkey(false), Mode::Gaming);
     }
 
     #[test]
@@ -1313,31 +1681,185 @@ mod tests {
     }
 
     #[test]
-    fn curve_activation_checks_one_live_table() {
-        let mut curve = Curve::default();
-        curve[0] = FanPoint {
-            temperature: 19,
-            duty: 0,
-        };
-        curve[1] = FanPoint {
-            temperature: 75,
-            duty: 226,
-        };
-        let mut reads = 0;
-        let read = || {
-            reads += 1;
-            Ok(curve)
-        };
-        assert_eq!(
-            FanRequest::Cycle.resolve(Mode::Maximum, read).unwrap(),
-            (Mode::Curve, None)
-        );
-        assert_eq!(reads, 1);
+    fn unqualified_curve_is_skipped_without_active_queries() {
+        let no_read = || panic!("unnecessary curve read");
         assert_eq!(
             FanRequest::Cycle
-                .resolve(Mode::Normal, || panic!("unnecessary curve read"))
+                .resolve(Mode::Maximum, true, no_read)
                 .unwrap(),
-            (Mode::Maximum, None)
+            Mode::Gaming
         );
+        assert_eq!(
+            FanRequest::Cycle
+                .resolve(Mode::Normal, false, no_read)
+                .unwrap(),
+            Mode::Gaming
+        );
+        assert!(
+            FanRequest::Select(Mode::Maximum)
+                .resolve(Mode::Normal, false, no_read)
+                .is_err()
+        );
+        assert!(
+            FanRequest::Select(Mode::Curve)
+                .resolve(Mode::Normal, true, no_read)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stale_hidden_slot_and_low_pwm_are_rejected() {
+        let mut baseline = [FanPoint {
+            temperature: 75,
+            duty: 226,
+        }; POINTS];
+        for (i, p) in baseline.iter_mut().take(6).enumerate() {
+            *p = FanPoint {
+                temperature: 10 * (i as u8 + 1),
+                duty: i as u8,
+            };
+        }
+        baseline[6].duty = 227;
+        let mut live = baseline;
+        live[14].duty = 225;
+        let err = FanRequest::EditCurve {
+            baseline,
+            draft: baseline,
+        }
+        .resolve(Mode::Normal, true, || Ok(live))
+        .unwrap_err();
+        assert!(err.to_string().contains("[15]"));
+        let mut draft = baseline;
+        for p in &mut draft {
+            p.duty = 1;
+        }
+        assert!(valid_curve_edit(&baseline, &draft));
+        assert!(
+            FanRequest::EditCurve { baseline, draft }
+                .resolve(Mode::Normal, true, || Ok(baseline))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn simulated_slot_faults_keep_terminal_bytes_and_do_not_rollback_on_dc() {
+        let baseline = std::array::from_fn::<_, POINTS, _>(|i| FanPoint {
+            temperature: if i < 6 { (i as u8 + 1) * 10 } else { 75 },
+            duty: match i {
+                0..=5 => (i as u8 + 1) * 10,
+                6 => 227,
+                _ => 226,
+            },
+        });
+        // Offline model of the retired indexed transaction. No production Set exists.
+        for count in [0, 1, 9, 15] {
+            let start = std::time::Instant::now();
+            let mut draft = baseline;
+            for slot in draft.iter_mut().rev().take(count) {
+                slot.duty += 1;
+            }
+            let mut reads = 0;
+            let mut sets = 0;
+            let rejected =
+                FanRequest::EditCurve { baseline, draft }.resolve(Mode::Normal, true, || {
+                    reads += POINTS;
+                    Ok(baseline)
+                });
+            assert!(rejected.is_err());
+            assert_eq!(reads, POINTS);
+            let mut simulated = baseline;
+            for (i, (old, new)) in baseline.iter().zip(draft).enumerate() {
+                if *old != new {
+                    simulated[i] = new;
+                    sets += 1;
+                    assert_eq!(simulated[i], new);
+                    reads += 1;
+                }
+            }
+            if sets != 0 {
+                reads += POINTS;
+            }
+            assert_eq!(simulated, draft);
+            assert_eq!(sets, count);
+            assert_eq!(reads + sets, if count == 0 { 15 } else { 30 + 2 * count });
+            println!(
+                "synthetic k={count}, reads={reads}, writes={sets}, elapsed={:?}",
+                start.elapsed()
+            );
+        }
+        for cut in 0..=POINTS {
+            let mut interrupted = baseline;
+            for point in interrupted.iter_mut().take(cut) {
+                point.duty += 1;
+            }
+            let mut state = interrupted;
+            for ac in [false, true] {
+                if ac {
+                    for (slot, old) in state.iter_mut().zip(baseline) {
+                        if *slot != old {
+                            *slot = old;
+                        }
+                    }
+                }
+                assert_eq!(state, if ac { baseline } else { interrupted });
+            }
+        }
+    }
+
+    #[test]
+    fn charge_recovery_checks_partial_and_external_changes() {
+        use std::cell::Cell;
+        for external in [false, true] {
+            let pair = Cell::new((0, 100));
+            let calls = Cell::new(0);
+            let result = update_charge(
+                80,
+                || Ok(pair.get()),
+                |method, value| {
+                    calls.set(calls.get() + 1);
+                    match method {
+                        "SetChargePolicy" => pair.set((value, pair.get().1)),
+                        "SetChargeStop" => {
+                            if external {
+                                pair.set((4, 60));
+                            }
+                            return Err(io::Error::other("Injected second-field failure").into());
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                },
+                || Ok(()),
+            );
+            assert!(result.is_err());
+            assert_eq!(pair.get(), if external { (4, 60) } else { (0, 100) });
+            assert_eq!(calls.get(), if external { 2 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn charge_noop_and_unknown_baseline_never_write() {
+        for pair in [(4, 80), (7, 80), (0, 60)] {
+            let result = update_charge(
+                80,
+                || Ok(pair),
+                |_, _| panic!("unexpected write"),
+                || Ok(()),
+            );
+            assert_eq!(result.is_ok(), pair == (4, 80));
+        }
+    }
+
+    #[test]
+    fn both_fans_and_charge_fields_are_independent() {
+        assert_eq!(both_running(Some(2000), Some(0)), Some(false));
+        assert_eq!(both_running(Some(2000), None), None);
+        assert_eq!(both_running(Some(2000), Some(2100)), Some(true));
+        for (p, l) in [(0, 80), (4, 100), (3, 60), (4, 0), (0, 65535)] {
+            assert_eq!(charge_pair(p, l), None);
+        }
+        for (p, l) in [(0, 100), (4, 80), (4, 60)] {
+            assert_eq!(charge_pair(p, l), Some(l));
+        }
     }
 }

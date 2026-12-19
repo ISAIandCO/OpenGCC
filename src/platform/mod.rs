@@ -1,3 +1,4 @@
+mod activity;
 pub(super) mod bridge;
 mod devices;
 mod display;
@@ -6,6 +7,7 @@ mod hardware_helper;
 mod hotkeys;
 mod lighting;
 mod power;
+mod recovery;
 mod settings;
 
 use std::io;

@@ -13,7 +13,7 @@ namespace OpenGCC;
 
 internal sealed partial class MainWindow : Window
 {
-    private enum Page { General, Monitoring, Cooling, Lighting, Storage, Settings, Updates }
+    private enum Page { General, Monitoring, Cooling, Battery, Automation, Lighting, Storage, Compatibility, Settings, Updates }
 
     private sealed record PageView(StackPanel Body, List<(Control Control, Func<bool> Available)> Availability, Action Update);
 
@@ -30,6 +30,8 @@ internal sealed partial class MainWindow : Window
     private readonly InfoBar status = new() { IsClosable = true };
     private readonly DispatcherQueueTimer timer;
     private readonly DispatcherQueueTimer retry;
+    private readonly DispatcherQueueTimer lease;
+    private bool checkingLease;
     private List<(Control Control, Func<bool> Available)> availability = [];
     private TrayIcon? tray;
     private HotkeyOsd? osd;
@@ -118,6 +120,17 @@ internal sealed partial class MainWindow : Window
         timer = DispatcherQueue.CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(2);
         timer.Tick += async (_, _) => await SampleAsync();
+        lease = DispatcherQueue.CreateTimer();
+        lease.Interval = TimeSpan.FromSeconds(15);
+        lease.Tick += async (_, _) =>
+        {
+            if (checkingLease || !ready || exiting || smoke || machine.Flag("connected") != true) return;
+            checkingLease = true;
+            try { await backend.CallAsync("heartbeat"); }
+            catch (Exception error) when (!exiting) { Report(error.Message, true); }
+            catch (Exception) when (exiting) { }
+            finally { checkingLease = false; }
+        };
         retry = DispatcherQueue.CreateTimer();
         retry.IsRepeating = false;
         retry.Tick += async (_, _) =>
@@ -148,6 +161,9 @@ internal sealed partial class MainWindow : Window
 
     private string PageTitle(Page item) => item switch
     {
+        Page.Battery => T("Battery", "Аккумулятор"),
+        Page.Compatibility => T("Compatibility", "Совместимость"),
+        Page.Automation => T("Automation", "Автоматизация"),
         Page.General => T("General", "Общие"),
         Page.Monitoring => T("Monitoring", "Мониторинг"),
         Page.Cooling => T("Cooling", "Охлаждение"),
@@ -159,11 +175,17 @@ internal sealed partial class MainWindow : Window
 
     private void BuildNavigation()
     {
-        var glyphs = new[] { "\uE80F", "\uE9D9", "\uE81E", "\uE706", "\uEDA2", "\uE713", "\uE895" };
+        static string Glyph(Page item) => item switch
+        {
+            Page.General => "\uE80F", Page.Monitoring => "\uE9D9", Page.Cooling => "\uE81E",
+            Page.Battery => "\uE83F", Page.Automation => "\uE945", Page.Lighting => "\uE706",
+            Page.Storage => "\uEDA2", Page.Compatibility => "\uE9D5", Page.Updates => "\uE895",
+            _ => "\uE713"
+        };
         navigation.MenuItems.Clear();
         foreach (Page item in Enum.GetValues<Page>().Where(CanShowPage))
         {
-            var entry = new NavigationViewItem { Content = PageTitle(item), Tag = item, Icon = new FontIcon { Glyph = glyphs[(int)item] } };
+            var entry = new NavigationViewItem { Content = PageTitle(item), Tag = item, Icon = new FontIcon { Glyph = Glyph(item) } };
             navigation.MenuItems.Add(entry);
         }
         if (navigation.IsLoaded) SelectCurrentPage();
@@ -247,7 +269,9 @@ internal sealed partial class MainWindow : Window
 
     public async Task RunSmokeTestAsync()
     {
-        await backend.CallAsync("probe");
+        machine = await backend.CallAsync("probe");
+        if (machine.Number("protocol") != 3 || machine.Flag("connected") != false || machine.Flag("writable") != false)
+            throw new InvalidOperationException("Smoke session reached firmware.");
         await backend.CallAsync("devices");
         await backend.CallAsync("sample");
         await backend.CallAsync("disks");
@@ -259,9 +283,9 @@ internal sealed partial class MainWindow : Window
         UpdateControls();
         IEnumerable<ComboBox> Pickers(UIElement element) => element switch
         {
-            ComboBox picker => [picker],
+            ComboBox picker => new[] { picker },
             Panel panel => panel.Children.SelectMany(Pickers),
-            _ => []
+            _ => Array.Empty<ComboBox>()
         };
         ComboBox Picker(string header) => Pickers(initial).Single(picker => Equals(picker.Header, header));
         var charge = Picker(T("Charge limit", "Предел заряда"));
@@ -340,6 +364,7 @@ internal sealed partial class MainWindow : Window
         if (exiting) return;
         exiting = true;
         timer.Stop();
+        lease.Stop();
         retry.Stop();
         try
         {
@@ -368,7 +393,7 @@ internal sealed partial class MainWindow : Window
     }
 
     private bool Foreground => visible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
-    private bool CoolingSensors => page is Page.Monitoring or Page.Cooling || page == Page.General && machine.Flag("connected") == true;
+    private bool CoolingSensors => page is Page.Monitoring or Page.Cooling || page == Page.Automation && automationSampling || page == Page.General && machine.Flag("connected") == true;
     private string? confirmedFanMode;
     private bool HasFirmwareProfile => machine.Text("firmware_profile") is not null;
     private bool FirmwareSupports(string key) => machine.Property("capabilities").Flag(key) == true;
@@ -377,6 +402,7 @@ internal sealed partial class MainWindow : Window
 
     private void UpdateTimer()
     {
+        updateBatteryVisibility?.Invoke();
         if (ready && Foreground && CoolingSensors && !exiting && !smoke) timer.Start();
         else timer.Stop();
     }
@@ -459,6 +485,8 @@ internal sealed partial class MainWindow : Window
         {
             case "machine":
                 machine = data;
+                if (!smoke && machine.Flag("connected") == true) lease.Start();
+                else lease.Stop();
                 if (machine.Flag("connected") != true)
                 {
                     telemetry = curve = default;
@@ -466,7 +494,7 @@ internal sealed partial class MainWindow : Window
                 }
                 UpdateControls();
                 UpdateTimer();
-                if (!smoke) _ = DetectLightingAsync();
+                if (!smoke && FirmwareSupports("keyboardQuery")) _ = DetectLightingAsync();
                 if (Foreground) _ = RefreshAsync();
                 break;
             case "system":
@@ -597,6 +625,9 @@ internal sealed partial class MainWindow : Window
             updatePage = () => { };
             switch (page)
             {
+                case Page.Battery: updatePage = BatteryHealthPage(); break;
+                case Page.Automation: updatePage = AutomationPage(); break;
+                case Page.Compatibility: updatePage = CompatibilityPage(); break;
                 case Page.General: BuildGeneral(); break;
                 case Page.Monitoring: BuildMonitoring(); break;
                 case Page.Cooling: BuildCooling(); break;

@@ -17,7 +17,7 @@ struct Panel {
     id: String,
 }
 
-fn internal_panel() -> io::Result<Panel> {
+fn active_paths() -> io::Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
     let (mut path_count, mut mode_count) = (0, 0);
     let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
     let mut queried = false;
@@ -52,6 +52,65 @@ fn internal_panel() -> io::Result<Panel> {
         return Err(io::Error::other("Display topology is changing"));
     }
 
+    Ok(paths)
+}
+
+// Explicit request only. Creating a DXGI factory can wake a discrete GPU.
+pub fn topology() -> io::Result<serde_json::Value> {
+    use serde_json::json;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let paths = active_paths()?;
+    let adapters = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }?;
+    let mut result = Vec::new();
+    for index in 0..64 {
+        let adapter = match unsafe { adapters.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(e) if e.code().0 as u32 == 0x887a0002 => break,
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(d) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if d.Flags & 2 != 0 {
+            continue;
+        }
+        let name = String::from_utf16_lossy(
+            &d.Description[..d
+                .Description
+                .iter()
+                .position(|v| *v == 0)
+                .unwrap_or(d.Description.len())],
+        );
+        let id = d.AdapterLuid;
+        let targets=paths.iter().filter(|path|{
+            let other=path.targetInfo.adapterId;
+            id.LowPart==other.LowPart && id.HighPart==other.HighPart
+        }).map(|path|{
+            let target=path.targetInfo;
+            let source=path.sourceInfo;
+            let connection=match target.outputTechnology {
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED=>"eDP",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL=>"Internal",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS=>"LVDS",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI=>"HDMI",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL=>"DisplayPort",
+                _=>"Other",
+            };
+            let rate=target.refreshRate;
+            json!({"connection":connection,"numerator":rate.Numerator,"denominator":rate.Denominator,
+                "source":format!("{:08X}:{:08X}/{}",source.adapterId.HighPart,source.adapterId.LowPart,source.id),
+                "target":target.id})
+        }).collect::<Vec<_>>();
+        result.push(
+            json!({"name":name,"luid":format!("{:08X}:{:08X}",id.HighPart,id.LowPart),
+            "pci":(d.DeviceId<<16)|d.VendorId,"subsystem":d.SubSysId,"outputs":targets}),
+        );
+    }
+    Ok(json!(result))
+}
+
+fn internal_panel() -> io::Result<Panel> {
+    let paths = active_paths()?;
     let path = paths
         .iter()
         .find(|p| {
@@ -214,7 +273,12 @@ impl Display {
         let current = dc.read()?;
         let original = match &self.saved {
             Some(saved) if saved.path == panel.path && current == saved.applied => saved.original,
-            _ => current,
+            Some(_) => {
+                return Err(io::Error::other(
+                    "The display or calibration changed externally. Release the previous correction first.",
+                ));
+            }
+            None => current,
         };
         let gain =
             white_point(temperature).ok_or_else(|| io::Error::other("Expected 5500–7500 K"))?;
@@ -298,6 +362,20 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "single DXGI and active display query which may wake a GPU"]
+    fn physical_display_routes() {
+        let routes = topology().unwrap();
+        assert!(
+            routes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| !a["outputs"].as_array().unwrap().is_empty())
+        );
+        println!("ROUTES={routes}");
+    }
 
     #[test]
     #[ignore = "requires an active internal Windows SDR display"]

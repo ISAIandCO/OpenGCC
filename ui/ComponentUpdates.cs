@@ -25,7 +25,7 @@ internal sealed partial class MainWindow
             GigabyteInstaller.CanInstall(new Uri("http://driverupdate.gigabytenb.com/base3/GCCDB/Package.exe"))))
             throw new InvalidOperationException("The update package source filter failed.");
 
-        var bios = ReadAorusBios();
+        var bios = HasFirmwareProfile && !smoke ? ReadAorusBios() : null;
         Action refreshGigabyte = bios is null ? () => { } : BuildGigabyteUpdates();
         var windows = Card(T("Drivers and firmware through Windows Update", "Драйверы и прошивки через Windows Update"));
         windows.Children.Add(ActionButton(T("Check for updates", "Проверить обновления"), CheckComponentUpdatesAsync,
@@ -39,6 +39,8 @@ internal sealed partial class MainWindow
         body.Children.Add(windows);
 
         Action refreshAorus = bios is null ? () => { } : BuildAorusSupport(bios);
+        if (bios is null) windows.Children.Add(ActionButton(T("AORUS 5 support", "Поддержка AORUS 5"),
+            () => OpenSettingsAsync(AorusSupport), () => !smoke));
 
         string[]? displayedTitles = null;
         updatePage = () =>
@@ -267,7 +269,8 @@ internal sealed partial class MainWindow
         var model = (key?.GetValue("SystemProductName") as string)?.Trim();
         var sku = (key?.GetValue("SystemSKU") as string)?.Trim();
         if (manufacturer is not ("GIGABYTE" or "GIGABYTE Technology Co., Ltd.") ||
-            (model != "AORUS 5 SE4" && (model != "AORUS 5 SE" || sku != "RX5MSE"))) return null;
+            (model != "AORUS 5 SE4" && model != "AORUS 5 SE") || sku != "RX5MSE" ||
+            (key?.GetValue("BaseBoardProduct") as string)?.Trim() != "AORUS 5 SE") return null;
         return (key?.GetValue("BIOSVersion") as string)?.Trim().ToUpperInvariant();
     }
 

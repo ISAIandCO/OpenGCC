@@ -8,6 +8,8 @@ $ErrorActionPreference = 'Stop'
 $pc = Get-CimInstance Win32_ComputerSystem
 $bios = Get-CimInstance Win32_BIOS
 $cpu = @(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name)
+. (Join-Path $PSScriptRoot 'Test-OpenGccIdentity.ps1')
+$verified = Test-OpenGccIdentity $pc (Get-CimInstance Win32_BaseBoard) $bios $cpu
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $hardwareService = Get-CimInstance Win32_Service -Filter "Name='OpenGCCHardware'"
@@ -25,7 +27,8 @@ $classes = foreach ($name in 'OpenGCC_SE4_Get', 'OpenGCC_SE4_Set', 'OpenGCC_SE4_
     if ($class) {
         $active = $null
         $instanceError = $null
-        if ($name -ne 'OpenGCC_SE4_Event') {
+        if ($FirmwareSnapshot -and $verified -and $name -eq 'OpenGCC_SE4_Get' -and
+            $class.CimClassQualifiers['Guid'].Value -eq '{ABBC0F6F-8EA1-11D1-00A0-C90629100000}') {
             try {
                 $instances = @(Get-CimInstance -Namespace root/WMI -ClassName $name -Filter 'Active = TRUE' -ErrorAction Stop)
                 $active = $instances.Count
@@ -44,6 +47,7 @@ $classes = foreach ($name in 'OpenGCC_SE4_Get', 'OpenGCC_SE4_Set', 'OpenGCC_SE4_
     }
 }
 $report = [ordered]@{
+    ReferenceCandidate = $verified
     Schema = 'OpenGCC.Diagnostics/3'
     Elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     UserAutorun = [bool]$runEntry
@@ -67,24 +71,38 @@ if ($FirmwareSnapshot) {
         MethodErrors = [ordered]@{}
         FanCurve = @()
     }
-    if ($firmwareReaders.Count -ne 1) {
+    if (!$verified) { $snapshot.ReadError = 'Unqualified board, processor, SKU, BIOS or EC.' }
+    elseif ($firmwareReaders.Count -ne 1) {
         if (!$snapshot.ReadError) { $snapshot.ReadError = 'Expected one active OpenGCC_SE4_Get instance.' }
     } else {
         $reader = $firmwareReaders[0]
         $methods = @(
             'getCpuTemp', 'getGpuTemp1', 'getRpm1', 'getRpm2', 'GetCPUFanDuty', 'GetGPUFanDuty',
             'GetAutoFanStatus', 'GetStepFanStatus', 'GetFixedFanStatus', 'GetFixedFanSpeed',
-            'GetNvThermalTarget', 'GetDynamicBoostStatus', 'GetAIBoostStatus', 'GetEcValueBoostStatus',
-            'GetChargePolicy', 'GetChargeStop', 'GetBrightness', 'GetTouchPad'
+            'GetNvThermalTarget', 'GetDynamicBoostStatus',
+            'GetChargePolicy', 'GetChargeStop'
         )
+        $signature = Get-CimClass -Namespace root/WMI -ClassName OpenGCC_SE4_Get
+        $ids = @(225,226,228,229,70,71,113,103,106,107,87,231,100,101)
         foreach ($method in $methods) {
             try {
+                $entry = $signature.CimClassMethods[$method]
+                $expected = $ids[[array]::IndexOf($methods,$method)]
+                $width = if ($expected -in 70,71,87,113,231) { 'UInt8' } else { 'UInt16' }
+                if (!$entry -or $entry.Qualifiers['WmiMethodId'].Value -ne $expected -or
+                    $entry.Parameters.Count -ne 1 -or $entry.Parameters['Data'].CimType -ne $width -or
+                    !$entry.Parameters['Data'].Qualifiers['Out'].Value) { throw 'Unverified method signature.' }
                 $response = Invoke-CimMethod -InputObject $reader -MethodName $method -ErrorAction Stop
                 $snapshot.Values[$method] = $response.Data
             } catch {
                 $snapshot.MethodErrors[$method] = $_.Exception.Message
             }
         }
+        $curve = $signature.CimClassMethods['GetFanIndexValue']
+        if ($curve -and $curve.Qualifiers['WmiMethodId'].Value -eq 104 -and $curve.Parameters.Count -eq 3 -and
+            $curve.Parameters['Index'].CimType -eq 'UInt8' -and $curve.Parameters['Index'].Qualifiers['In'].Value -and
+            $curve.Parameters['Temperture'].CimType -eq 'UInt8' -and $curve.Parameters['Temperture'].Qualifiers['Out'].Value -and
+            $curve.Parameters['Value'].CimType -eq 'UInt8' -and $curve.Parameters['Value'].Qualifiers['Out'].Value) {
         $snapshot.FanCurve = @(for ($index = 0; $index -lt 15; $index++) {
             try {
                 $response = Invoke-CimMethod -InputObject $reader -MethodName GetFanIndexValue -Arguments @{ Index = [byte]$index } -ErrorAction Stop
@@ -98,10 +116,12 @@ if ($FirmwareSnapshot) {
                 [pscustomobject]@{ Index = $index; Temperature = $null; Duty = $null; Error = $_.Exception.Message }
             }
         })
+        } else { $snapshot.MethodErrors.GetFanIndexValue = "Unverified curve signature." }
     }
     $report.FirmwareSnapshot = $snapshot
 }
-if ($WatchSeconds -gt 0 -and $classes.Name -contains 'OpenGCC_SE4_Event') {
+if ($WatchSeconds -gt 0 -and $verified -and $classes.Name -contains 'OpenGCC_SE4_Event' -and
+    (Get-CimClass -Namespace root/WMI -ClassName OpenGCC_SE4_Event).CimClassQualifiers['Guid'].Value -eq '{ABBC0F72-8EA1-11D1-00A0-C90629100000}') {
     $subscription = 'OpenGCC-' + [guid]::NewGuid().ToString('N')
     $registered = $false
     try {
@@ -112,7 +132,7 @@ if ($WatchSeconds -gt 0 -and $classes.Name -contains 'OpenGCC_SE4_Event') {
             $pending = Wait-Event -SourceIdentifier $subscription -Timeout 1
             if ($pending) {
                 $data = $pending.SourceEventArgs.NewEvent.Data
-                if ($null -ne $data -and $data.Count -eq 4) {
+                if ($null -ne $data -and $data.Count -eq 4 -and $data[0] -in 202,204,246) {
                     $report.Events += [pscustomobject]@{ TimeUtc = $pending.TimeGenerated.ToUniversalTime().ToString('o'); Data = @($data) }
                 }
                 Remove-Event -EventIdentifier $pending.EventIdentifier

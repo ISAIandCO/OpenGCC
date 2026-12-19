@@ -1,0 +1,37 @@
+# Disposable hosted Windows runner only. Never remove an existing installation.
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    (Get-Service OpenGCCHardware -ErrorAction SilentlyContinue) -or
+    (Test-Path "$env:ProgramFiles\OpenGCC Hardware Service") -or
+    (Get-CimInstance Win32_ComputerSystem).Manufacturer -like '*GIGABYTE*') {
+    throw 'This rehearsal requires a clean GitHub-hosted Windows image.'
+}
+$old = Join-Path $env:RUNNER_TEMP 'opengcc-prior'
+$archive = "$old.zip"
+Invoke-WebRequest 'https://github.com/ISAIandCO/OpenGCC/releases/download/v0.4.6/OpenGCC-windows-x64.zip' -OutFile $archive
+if ((Get-FileHash $archive).Hash -ne 'feb9754d50a50481e10718fb6870cba1f3c1c61433b6ca37b61465127ff75f1d') {throw 'Unexpected previous release'}
+Expand-Archive $archive $old
+$previous = Join-Path $old 'OpenGCC.Hardware.msi'
+$next = (Resolve-Path 'dist/verify/OpenGCC.Hardware.msi').Path
+function Invoke-ServicePackage([string]$Action, [string]$Package) {
+    $child = Start-Process msiexec.exe -ArgumentList "$Action ""$Package"" /qn /norestart" -WindowStyle Hidden -Wait -PassThru
+    if ($child.ExitCode -ne 0) {throw "Windows Installer failed ($($child.ExitCode))"}
+    if ($Action -eq '/x') {
+        if (Get-Service OpenGCCHardware -ErrorAction SilentlyContinue) {throw 'Service still registered'}
+        return
+    }
+    $service = Get-CimInstance Win32_Service -Filter "Name='OpenGCCHardware'"
+    $binary = "$env:ProgramFiles\OpenGCC Hardware Service\OpenGCC.Hardware.exe"
+    $expected = Join-Path (Split-Path $Package) 'OpenGCC.Backend.exe'
+    if ($service.State -ne 'Running' -or $service.StartMode -ne 'Auto' -or
+        (Get-FileHash $binary).Hash -ne (Get-FileHash $expected).Hash) {throw 'Service verification failed'}
+    foreach ($class in 'OpenGCC_SE4_Get','OpenGCC_SE4_Set','OpenGCC_SE4_Event') {
+        Get-CimClass -Namespace root/WMI -ClassName $class -ErrorAction Stop | Out-Null
+    }
+}
+Invoke-ServicePackage /i $previous
+Invoke-ServicePackage /i $next
+Invoke-ServicePackage /fa $next
+Invoke-ServicePackage /x $next
+Invoke-ServicePackage /i $previous
+Invoke-ServicePackage /x $previous

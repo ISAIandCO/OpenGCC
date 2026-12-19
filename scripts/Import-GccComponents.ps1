@@ -52,16 +52,9 @@ if ($PSCmdlet.ParameterSetName -ne 'Extract') {
     }
 
     $computer = Get-CimInstance Win32_ComputerSystem
-    $model = ($computer.Model -replace '\s+', ' ').Trim()
-    $knownAlias = $false
-    if ($model -eq 'AORUS 5 SE') {
-        $bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion.Trim()
-        $cpu = @(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name)
-        $knownAlias = $bios -in @('FB0E', 'FB0F') -and
-            $cpu.Count -eq 1 -and $cpu[0] -match '(?<![\w-])i7-12700H(?![\w-])'
-    }
-    if (($model -ne 'AORUS 5 SE4' -and -not $knownAlias) -or
-        $computer.Manufacturer.Trim() -notin @('GIGABYTE', 'GIGABYTE Technology Co., Ltd.')) {
+    . (Join-Path $PSScriptRoot 'Test-OpenGccIdentity.ps1')
+    $cpu = @(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name)
+    if (!(Test-OpenGccIdentity $computer (Get-CimInstance Win32_BaseBoard) (Get-CimInstance Win32_BIOS) $cpu)) {
         throw 'This schema registration is restricted to GIGABYTE AORUS 5 SE4.'
     }
     $provider = Get-CimInstance -Namespace root/WMI -ClassName GB_WMIACPI_Get -ErrorAction SilentlyContinue

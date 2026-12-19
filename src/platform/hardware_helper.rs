@@ -28,7 +28,7 @@ use super::{
 const SERVICE: PCWSTR = w!("OpenGCCHardware");
 const LEGACY_MUTEX: PCWSTR = w!("Local\\OpenGCC.ControlPanel");
 static HOLDING_LEGACY_MUTEX: AtomicBool = AtomicBool::new(false);
-const ENDPOINT: PCWSTR = w!(r"\\.\pipe\OpenGCC.Hardware.v2");
+const ENDPOINT: PCWSTR = w!(r"\\.\pipe\OpenGCC.Hardware.v3");
 const MAX_FRAME: usize = 8192;
 // CreateFileW also needs read-attributes access when opening the client end.
 const PIPE_ACCESS: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -159,7 +159,32 @@ fn service_pid() -> io::Result<u32> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    version: u8,
+    sequence: u64,
+    command: Command,
+}
+
+fn decode_request(bytes: &[u8], expected: u64) -> io::Result<Command> {
+    if bytes.len() > MAX_FRAME {
+        return Err(io::Error::other("Oversized hardware frame"));
+    }
+    let packet: Request = serde_json::from_slice(bytes)?;
+    if packet.version != 3
+        || packet.sequence != expected
+        || (expected == 1 && !matches!(packet.command, Command::Probe))
+    {
+        return Err(io::Error::other(
+            "Incompatible or duplicate hardware command",
+        ));
+    }
+    Ok(packet.command)
+}
+
 pub struct Client {
+    sequence: u64,
     pipe: File,
     _legacy_mutex: OwnedHandle,
     replies: Receiver<Reply>,
@@ -255,6 +280,7 @@ impl Client {
         HOLDING_LEGACY_MUTEX.store(true, Ordering::Release);
         Ok(Self {
             pipe,
+            sequence: 0,
             _legacy_mutex: legacy_mutex,
             replies,
             interrupt,
@@ -264,7 +290,10 @@ impl Client {
 
     pub fn call(&mut self, command: &Command) -> io::Result<Reply> {
         // The entire command is one pipe message, so a client cannot reserve the worker with a partial frame.
-        let bytes = serde_json::to_vec(command)?;
+        self.sequence += 1;
+        let bytes = serde_json::to_vec(
+            &serde_json::json!({"version":3,"sequence":self.sequence,"command":command}),
+        )?;
         if bytes.len() > MAX_FRAME {
             return Err(io::Error::other("Hardware command too long"));
         }
@@ -452,8 +481,15 @@ fn conversation(pipe: &File, interrupt: &OwnedHandle, worker: &mut Worker) -> io
     session(pipe)?;
     let mut buffer = [0u8; MAX_FRAME];
     let mut events = None;
-    let mut read_timeout = 5000;
+    let mut sequence = 1;
+    let mut deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
+        let read_timeout = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u32;
+        if read_timeout == 0 {
+            return Err(io::Error::other("Desktop lease expired"));
+        }
         let size = operation(pipe, interrupt, read_timeout, |pending| unsafe {
             ReadFile(
                 pipe.as_raw_handle(),
@@ -464,8 +500,14 @@ fn conversation(pipe: &File, interrupt: &OwnedHandle, worker: &mut Worker) -> io
             )
         })?;
         desktop_user(pipe, session(pipe)?)?;
-        read_timeout = INFINITE;
-        let command = serde_json::from_slice::<Command>(&buffer[..size as usize])?;
+        let command = decode_request(&buffer[..size as usize], sequence)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other("Desktop lease expired"));
+        }
+        if matches!(command, Command::Probe | Command::Heartbeat) {
+            deadline = std::time::Instant::now() + Duration::from_secs(60);
+        }
+        sequence += 1;
         let done = matches!(command, Command::Quit);
         let reply = worker.run(command);
         if let Reply::Machine {
@@ -521,7 +563,10 @@ unsafe extern "system" fn control(
                     | WTS_SESSION_LOGON
                     | WTS_SESSION_LOGOFF
             ) => {}
-        SERVICE_CONTROL_INTERROGATE | SERVICE_CONTROL_SESSIONCHANGE => return NO_ERROR,
+        SERVICE_CONTROL_POWEREVENT if matches!(kind, 4 | 7 | 18) => {}
+        SERVICE_CONTROL_INTERROGATE
+        | SERVICE_CONTROL_SESSIONCHANGE
+        | SERVICE_CONTROL_POWEREVENT => return NO_ERROR,
         _ => return ERROR_CALL_NOT_IMPLEMENTED,
     }
     unsafe {
@@ -535,7 +580,10 @@ fn status(handle: SERVICE_STATUS_HANDLE, state: u32, result: u32) {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
+            SERVICE_ACCEPT_STOP
+                | SERVICE_ACCEPT_SHUTDOWN
+                | SERVICE_ACCEPT_SESSIONCHANGE
+                | SERVICE_ACCEPT_POWEREVENT
         } else {
             0
         },
@@ -553,7 +601,12 @@ fn serve(handle: SERVICE_STATUS_HANDLE, interrupt: &OwnedHandle) -> io::Result<(
     let pipe = create(ENDPOINT, "IU")?;
     settings::use_hardware_session();
     let mut worker = Worker::default();
-    if settings::read_num("FanRestorePending") == Some(1) {
+    if settings::read_num("FanRestorePending") == Some(1)
+        || !matches!(
+            super::recovery::current(),
+            Ok(super::recovery::State::Clear)
+        )
+    {
         worker.run(Command::Probe);
         worker.run(Command::Safe);
     }
@@ -569,8 +622,9 @@ fn serve(handle: SERVICE_STATUS_HANDLE, interrupt: &OwnedHandle) -> io::Result<(
             ConnectNamedPipe(pipe.as_raw_handle(), pending)
         });
         if accepted.is_ok() {
-            let _ = conversation(&pipe, interrupt, &mut worker);
-            worker.run(Command::Quit);
+            if conversation(&pipe, interrupt, &mut worker).is_err() {
+                worker.run(Command::Quit);
+            }
             worker = Worker::default();
             settings::write_num("HardwareControl", 0)?;
         } else if unsafe { WaitForSingleObject(interrupt.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
@@ -650,11 +704,23 @@ mod tests {
         let Reply::Telemetry(sample) = client.call(&Command::Sample).unwrap() else {
             panic!("Missing telemetry reply")
         };
-        assert!(sample.cpu.is_some() && sample.rpm1.is_some());
+        assert!(sample.cpu.is_some() && sample.rpm1.is_some() && sample.rpm2.is_some());
         println!(
             "CPU {:?} C, GPU {:?} C, fans {:?}/{:?} RPM",
             sample.cpu, sample.gpu, sample.rpm1, sample.rpm2
         );
+    }
+
+    #[test]
+    fn stale_duplicate_or_wrong_protocol_fails_before_dispatch() {
+        let bytes = br#"{"version":3,"sequence":1,"command":"Probe"}"#;
+        assert!(decode_request(bytes, 1).is_ok());
+        assert!(decode_request(bytes, 2).is_err());
+        assert!(decode_request(br#"{"version":2,"sequence":1,"command":"Probe"}"#, 1).is_err());
+        assert!(
+            decode_request(br#"{"version":3,"sequence":1,"command":{"Boost":true}}"#, 1).is_err()
+        );
+        assert!(decode_request(&[0; MAX_FRAME + 1], 1).is_err());
     }
 
     #[test]
@@ -679,7 +745,7 @@ mod tests {
             })
             .unwrap();
             assert!(matches!(
-                serde_json::from_slice::<Command>(&data[..size as usize]).unwrap(),
+                decode_request(&data[..size as usize], 1).unwrap(),
                 Command::Probe
             ));
             deliver(&server, &wake, Packet::Key(204, 1)).unwrap();

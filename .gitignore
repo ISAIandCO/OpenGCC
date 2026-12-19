@@ -9,3 +9,6 @@
 *.cat
 *.msi
 *.zip
+
+/tests/**/bin/
+/tests/**/obj/

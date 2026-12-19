@@ -337,7 +337,15 @@ mod tests {
         assert_eq!(profile("AORUS 5 SE4", "RX5MVE", "FB0F", cpu), None);
         assert_eq!(profile("AORUS 5 SE", "RX5MSE", "FB0E", cpu), None);
         assert_eq!(profile("AORUS 5 SE", "RX5MSE", "FB0F", "i7-13700H"), None);
-        assert_eq!(profile("AORUS 15 SE4", "RX5MSE", "FB0F", cpu), None);
+        for model in [
+            "AORUS 15 SE4",
+            "AORUS 5 KE4",
+            "AORUS 5 XE4",
+            "AORUS 5 SE4 rev2",
+            "G5",
+        ] {
+            assert_eq!(profile(model, "RX5MSE", "FB0F", cpu), None);
+        }
         assert_eq!(
             FirmwareProfile::detect("Other", "AORUS 5 SE4", "RX5MSE", "FB0F", cpu),
             None

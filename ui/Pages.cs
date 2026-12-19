@@ -10,7 +10,9 @@ namespace OpenGCC;
 
 internal sealed partial class MainWindow
 {
-    private static readonly int[][] PowerPresets = [[100, 100, 40, 70], [100, 100, 10, 45], [99, 85, 75, 90]];
+    private int[][] PowerPresets => system.Property("presets") is { ValueKind: JsonValueKind.Array } presets
+        ? presets.Deserialize<int[][]>() ?? [] : [];
+
 
     private static TextBlock Text(string value = "", int size = 14) =>
         new() { Text = value, FontSize = size, TextWrapping = TextWrapping.Wrap };
@@ -67,7 +69,7 @@ internal sealed partial class MainWindow
         return button;
     }
 
-    private static ComboBox Choices(string label, IEnumerable<string> values, int selected = -1)
+    private static ComboBox Choices(string label, string[] values, int selected = -1)
     {
         var combo = new ComboBox { Header = label, HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach (string value in values) combo.Items.Add(value);
@@ -142,7 +144,7 @@ internal sealed partial class MainWindow
             if (profile.SelectedIndex < 0 || profile.SelectedIndex == 3 && settings.Any(box => !double.IsFinite(box.Value))) return;
             int[] values = profile.SelectedIndex == 3 ? settings.Select(box => (int)box.Value).ToArray() : PowerPresets[profile.SelectedIndex];
             await RunAsync("power", values, data => system = data, T("Power profile applied.", "Профиль питания применён."));
-        }, () => ready && profile.SelectedIndex >= 0, true));
+        }, () => ready && profile.SelectedIndex >= 0 && (profile.SelectedIndex == 3 || profile.SelectedIndex < PowerPresets.Length), true));
         power.Children.Add(ActionButton(T("Restore previous plan", "Вернуть прежний план"),
             () => RunAsync("powerRestore", null, data => system = data, T("Windows plan restored.", "План Windows восстановлен.")),
             () => ready && system.Flag("managed_plan") == true));
@@ -253,7 +255,8 @@ internal sealed partial class MainWindow
                 setTemperature(preset < 0 ? temperaturePresets.Length : preset);
             }
             else setTemperature(-1);
-            boostNow.Text = "NVIDIA Dynamic Boost · " + FlagLabel(telemetry.Flag("boost"));
+            boostNow.Text = T("Firmware flag", "Флаг прошивки") + " · " + FlagLabel(telemetry.Flag("boost")) +
+                T(" · Power gain not measured", " · Прирост мощности не измерен");
             setBoost(telemetry.Flag("boost") switch { true => 1, false => 2, _ => -1 });
             nvidiaPanel.Visibility = machine.Flag("nvidia") == true ? Visibility.Visible : Visibility.Collapsed;
             observed.Text = $"{T("Brightness", "Яркость")} {Reading(devices, "brightness", "%")}    {T("Volume", "Громкость")} {Reading(devices, "volume", "%")}";
@@ -291,8 +294,51 @@ internal sealed partial class MainWindow
         foreach (var item in new[] { cpuTemp, cpuLoad, memory }) cpu.Children.Add(item);
         foreach (var item in new[] { gpuTemp, fans, mode }) gpu.Children.Add(item);
         Pair(cpu, gpu);
+        var graphics = Card(T("Display routing and processor policy", "Маршруты дисплеев и параметры процессора"));
+        var readings = Text();
+        graphics.Children.Add(Text(T("A single DXGI and NVML query may wake the GPU. Scan-out does not identify the rendering GPU. MUX and disconnected ports remain unknown.",
+            "Разовый запрос DXGI и NVML может разбудить GPU. Вывод изображения и рендеринг могут выполняться на разных GPU. MUX и отключённые порты не определены.")));
+        graphics.Children.Add(ActionButton(T("Read once", "Считать один раз"), () => RunExclusiveAsync(async () =>
+        {
+            readings.Text = T("Reading…", "Чтение…");
+            var policy = await backend.CallAsync("cpuPolicy");
+            string PairText(string key)
+            {
+                var pair = policy.Property(key);
+                return pair.ValueKind == JsonValueKind.Array && pair.GetArrayLength() == 2
+                    ? string.Join(" / ", pair.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.Number ? v.GetRawText() : "—")) : "—";
+            }
+            var lines = new List<string> { $"PowrProf · AC / DC · PERFEPP1 {PairText("epp1")} · PERFBOOSTMODE {PairText("boost")}" };
+            readings.Text = string.Join('\n', lines);
+            var adapters = await backend.CallAsync("topology");
+            foreach (var adapter in adapters.EnumerateArray())
+            {
+                lines.Add($"DXGI · {adapter.Text("name")} · {adapter.Text("luid")}");
+                foreach (var output in adapter.Property("outputs").EnumerateArray())
+                {
+                    var rate = output.Number("denominator") is > 0
+                        ? $"{output.Number("numerator")}/{output.Number("denominator")} Hz" : "—";
+                    lines.Add($"   {output.Text("source")} → {output.Text("connection")} #{output.Number("target")} · {rate}");
+                }
+            }
+            readings.Text = string.Join('\n', lines);
+            bool ru = russian;
+            lines.Add(await Task.Run(() => GraphicsSnapshot.Read(adapters, ru)));
+            lines.Add(T($"One sample at {DateTime.Now:T}. Ampere laptop GPU power uses a one-second average. A limit does not establish write access or a Boost gain.",
+                $"Разовый замер в {DateTime.Now:T}. Мощность мобильных Ampere усредняется за секунду. Значение лимита не подтверждает возможность записи или прирост от Boost."));
+            readings.Text = string.Join('\n', lines);
+        }), () => ready && !smoke, true));
+        graphics.Children.Add(readings);
+        graphics.Children.Add(ActionButton(T("Windows graphics preferences", "Параметры графики Windows"),
+            () => OpenSettingsAsync("ms-settings:display-advancedgraphics"), () => !smoke));
+        graphics.Children.Add(ActionButton(T("Advanced display settings", "Дополнительные параметры дисплея"),
+            () => OpenSettingsAsync("ms-settings:display-advanced"), () => !smoke));
+        AddObservations(graphics);
+        body.Children.Add(graphics);
+        var recordSample = AddSampleHistory();
         updatePage = () =>
         {
+            recordSample();
             cpuTemp.Text = $"CPU · {Reading(telemetry, "cpu", " °C")}";
             cpuLoad.Text = T("Processor utilization", "Загрузка процессора") + " · " + Reading(telemetry, "cpu_load", "%");
             memory.Text = T("Memory in use", "Использование памяти") + " · " + Reading(telemetry, "memory", "%");
@@ -384,6 +430,21 @@ internal sealed partial class MainWindow
                     counters.Add($"{T("Written", "Записано")} · {written / 1_000_000_000_000d:N2} {T("TB", "ТБ")}");
                 if (disk.Property("bytes_read") is { ValueKind: JsonValueKind.Number } read && read.TryGetUInt64(out ulong readBytes))
                     counters.Add($"{T("Read", "Прочитано")} · {readBytes / 1_000_000_000_000d:N2} {T("TB", "ТБ")}");
+                if (bus == "NVMe" && disk.Number("warning") is int warnings)
+                {
+                    counters.Add($"{T("Critical warning bits", "Флаги предупреждений")} · 0x{warnings:X2}");
+                    if (disk.Number("wear") is int used)
+                        counters.Add($"{T("Endurance used (estimate)", "Использовано ресурса (оценка)")} · {used}%");
+                    if (disk.Number("spare") is int spare)
+                        counters.Add($"{T("Available spare", "Доступный резерв")} · {spare}%");
+                    foreach (var (key, label) in new[] {
+                        ("media_errors", T("Media errors", "Ошибки носителя")),
+                        ("unsafe_shutdowns", T("Unsafe shutdowns", "Аварийные отключения")),
+                        ("warning_minutes", T("Warning temperature, min", "Повышенная температура, мин")),
+                        ("critical_minutes", T("Critical temperature, min", "Критическая температура, мин")) })
+                        if (disk.Property(key) is { ValueKind: JsonValueKind.Number } count && count.TryGetUInt64(out var n))
+                            counters.Add($"{label} · {n:N0}");
+                }
                 if (counters.Count > 0) list.Children.Add(Text(string.Join("   /   ", counters)));
             }
         };

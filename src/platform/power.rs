@@ -92,14 +92,37 @@ fn profile(scheme: &GUID) -> io::Result<PowerProfile> {
     .ok_or_else(|| io::Error::other("The power scheme uses values outside the editor's range"))
 }
 
-pub fn state() -> (Option<String>, Option<PowerProfile>, bool) {
+pub fn processor_policy() -> serde_json::Value {
     let Ok(scheme) = active() else {
-        return (None, None, false);
+        return serde_json::Value::Null;
+    };
+    let read = |id: u128| {
+        let setting = GUID::from_u128(id);
+        [true, false].map(|ac| read_value(&scheme, &CPU_GROUP, &setting, ac).ok())
+    };
+    serde_json::json!({
+        "epp1":read(0x36687f9e_e3a5_4dbf_b1dc_15eb381c6864),
+        "boost":read(0xbe337238_0d82_4146_a960_4f3749d470c7)
+    })
+}
+
+pub fn state() -> (Option<String>, Option<PowerProfile>, bool, Option<String>) {
+    let Ok(scheme) = active() else {
+        return (None, None, false, None);
     };
     (
         scheme_name(&scheme).ok(),
         profile(&scheme).ok(),
         is_managed(scheme),
+        Some(format!(
+            "{:?}",
+            windows::core::GUID::from_values(
+                scheme.data1,
+                scheme.data2,
+                scheme.data3,
+                scheme.data4
+            )
+        )),
     )
 }
 
@@ -144,6 +167,14 @@ fn previous() -> GUID {
 }
 
 fn delete(guid: &GUID) -> io::Result<()> {
+    if !is_managed(*guid) || bytes(active()?) == bytes(*guid) {
+        return Err(io::Error::other(
+            "Refusing to delete an active or unmanaged plan",
+        ));
+    }
+    if scheme_name(guid).is_ok_and(|name| name != "OpenGCC") {
+        return Err(io::Error::other("The power plan was renamed externally"));
+    }
     let status = unsafe { PowerDeleteScheme(null_mut(), guid) };
     if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND) {
         Ok(())
@@ -204,10 +235,23 @@ pub fn apply(request: PowerProfile) -> io::Result<()> {
                 "Windows did not retain the requested power settings",
             ));
         }
+        if bytes(active()?) != bytes(old) {
+            return Err(io::Error::other(
+                "The active plan changed during preparation",
+            ));
+        }
         check(unsafe { PowerSetActiveScheme(null_mut(), &new) })?;
         if bytes(active()?) != bytes(new) {
             return Err(io::Error::other(
                 "Windows did not activate the OpenGCC plan",
+            ));
+        }
+        if profile(&new).ok() != Some(request) {
+            if bytes(active()?) == bytes(new) {
+                check(unsafe { PowerSetActiveScheme(null_mut(), &old) })?;
+            }
+            return Err(io::Error::other(
+                "Windows changed the requested indices after activation",
             ));
         }
         Ok(())

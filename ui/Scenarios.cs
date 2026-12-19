@@ -24,7 +24,7 @@ internal sealed partial class MainWindow
     {
         var card = Card(T("Operating scenarios", "Сценарии работы"));
         int selected = ReadSetting("LastScenario") is int saved && saved >= 0 && saved < Scenarios.Length ? saved : 0;
-        var picker = Choices(T("Scenario", "Сценарий"), Scenarios.Select(ScenarioName), selected);
+        var picker = Choices(T("Scenario", "Сценарий"), Scenarios.Select(ScenarioName).ToArray(), selected);
         var parameters = Text();
         var lastRun = Text();
         var access = Text();
@@ -35,8 +35,7 @@ internal sealed partial class MainWindow
         {
             int index = picker.SelectedIndex;
             return index < 0 ? Task.CompletedTask : ApplyScenarioAsync(index, lastRun);
-        }, () => CanWrite && picker.SelectedIndex >= 0 &&
-            (!Scenarios[picker.SelectedIndex].RequiresAc || system.Number("source") == 1), true));
+        }, () => ready && picker.SelectedIndex >= 0, true));
         card.Children.Add(lastRun);
         picker.SelectionChanged += (_, _) => UpdateControls();
         body.Children.Add(card);
@@ -57,70 +56,222 @@ internal sealed partial class MainWindow
                 $"{T("Cooling", "Охлаждение")} · {ModeName(scenario.Fan)}\n" +
                 $"{T("Color temperature", "Цветовая температура")} · {color}\n" +
                 $"NVIDIA Dynamic Boost · {FlagLabel(scenario.Nvidia)}\n" +
-                $"{T("Keyboard backlight", "Подсветка клавиатуры")} · {backlight}";
+                $"{T("Keyboard backlight (optional)", "Подсветка клавиатуры (необязательно)")} · {backlight}";
             access.Text = scenario.RequiresAc && !onAc ? T("This scenario requires AC power.", "Для этого сценария нужно питание от сети.") :
-                CanWrite ? "" : T("Firmware access is required for cooling, GPU boost and keyboard settings.",
-                    "Для охлаждения, ускорения GPU и подсветки нужен доступ к оборудованию.");
+                (ScenarioHardwareBlock(scenario) ?? "");
         };
+    }
+
+    private static int[]? ScenarioPowerValues(JsonElement data)
+    {
+        var values = data.Property("profile_values");
+        if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() != 4) return null;
+        var result = new int[4];
+        for (int i = 0; i < result.Length; i++)
+        {
+            if (values[i].ValueKind != JsonValueKind.Number || !values[i].TryGetInt32(out int value)) return null;
+            result[i] = value;
+        }
+        return result;
+    }
+
+    private string? ScenarioHardwareBlock(Scenario scenario)
+    {
+        if (system.Text("conflict") is not null)
+            return T("Another controller owns the hardware.", "Оборудованием управляет другое приложение.");
+        if (!CanWrite) return AccessStatus();
+        if (!FirmwareSupports("cooling") || scenario.Fan == "Maximum" && machine.Flag("maximum") != true ||
+            scenario.Fan == "Curve" && machine.Flag("curveQualified") != true)
+            return T("The required cooling mode is unavailable or unqualified.",
+                "Обязательный режим охлаждения недоступен или не прошёл квалификацию.");
+        if (!FirmwareSupports("boost"))
+            return T("The required Dynamic Boost control is unavailable.", "Обязательное управление Dynamic Boost недоступно.");
+        return null;
+    }
+
+    private int[]? ScenarioPowerPreset(Scenario scenario)
+    {
+        var presets = PowerPresets;
+        return scenario.Power < presets.Length && presets[scenario.Power] is { Length: 4 } preset ? preset : null;
+    }
+
+    private static bool ScenarioHasFreshSpinup(JsonElement sample)
+    {
+        var time = sample.Property("sampledAtMs");
+        if (time.ValueKind != JsonValueKind.Number || !time.TryGetInt64(out long sampledAt)) return false;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        return ScenarioSafety.CoolingConfirmed(now, sampledAt, sample.Flag("spinup") == true,
+            sample.Number("rpm1"), sample.Number("rpm2"));
     }
 
     private Task ApplyScenarioAsync(int index, TextBlock result) => RunExclusiveAsync(async () =>
     {
         var scenario = Scenarios[index];
-        var state = await backend.CallAsync("state");
-        if (state.Property("machine") is { ValueKind: JsonValueKind.Object } current) machine = current;
-        system = state.Property("system");
-        bool onAc = system.Number("source") == 1;
-        if (system.Text("conflict") is { } conflict)
-            throw new InvalidOperationException(T($"Hardware is controlled by {conflict}.", $"Оборудованием управляет {conflict}."));
-        if (!CanWrite)
-            throw new InvalidOperationException(AccessStatus());
-        if (scenario.RequiresAc && !onAc)
-            throw new InvalidOperationException(T("This scenario requires AC power.", "Для этого сценария нужно питание от сети."));
+        string cooling = T("Cooling", "Охлаждение");
+        string power = T("Windows power profile", "Профиль питания Windows");
+        string color = T("Display color", "Цвет дисплея");
+        const string boost = "NVIDIA Dynamic Boost";
+        string[] required = [cooling, boost, power, color];
+        var results = required.ToDictionary(name => name, _ => T("Skipped because a prerequisite failed.",
+            "Пропущено из-за невыполненного предусловия."));
+        string preflight = T("Preflight", "Проверка предусловий");
+        string step = preflight;
+        bool submitted = false;
+        string spinupRequired = T("Higher power requires confirmed spin-up from both fans.",
+            "Для повышения мощности нужно подтверждение раскрутки обоих вентиляторов.");
+        bool complete = false;
+        int? source = null;
 
-        var incomplete = new List<string>();
-        async Task Apply(string name, string operation, object value, Action<JsonElement>? accept = null)
+
+        async Task ReadSystemAsync()
         {
-            try
-            {
-                var response = await backend.CallAsync(operation, value);
-                accept?.Invoke(response);
-            }
-            catch (Exception error) { incomplete.Add($"{name} · {error.Message}"); }
+            var state = await backend.CallAsync("state");
+            if (state.Property("machine") is { ValueKind: JsonValueKind.Object } current) machine = current;
+            system = state.Property("system");
         }
 
-        await Apply(T("Power", "Питание"), "power", PowerPresets[scenario.Power], data => system = data);
-        await Apply(T("Display color", "Цвет дисплея"), "temperature", scenario.Kelvin, data => system = data);
-        bool requiresNetworkPower = scenario.RequiresAc && system.Number("source") != 1;
-        if (!requiresNetworkPower && CanWrite)
+        void CheckPreconditions()
         {
-            if (FirmwareSupports("cooling") && (scenario.Fan != "Curve" || FirmwareSupports("curve")))
-                await Apply(T("Cooling", "Охлаждение"), "fan", scenario.Fan);
-            if (FirmwareSupports("boost"))
-                await Apply("NVIDIA Dynamic Boost", "boost", scenario.Nvidia);
-            try
-            {
-                SetLighting(await backend.CallAsync("lighting"));
-                if (lighting.ValueKind == JsonValueKind.Object)
-                    await Apply(T("Keyboard backlight", "Подсветка клавиатуры"), "lightSet",
-                        new int?[] { system.Number("source") == 1 ? scenario.KeyboardAc : scenario.KeyboardDc, null }, data => lighting = data);
-                else incomplete.Add(T("Keyboard backlight unavailable.", "Подсветка клавиатуры недоступна."));
-            }
-            catch (Exception error) { incomplete.Add($"{T("Keyboard backlight", "Подсветка клавиатуры")} · {error.Message}"); }
+            if (exiting) throw new OperationCanceledException(T("OpenGCC is closing.", "OpenGCC закрывается."));
+            string? why = ScenarioHardwareBlock(scenario);
+            if (why is not null) throw new InvalidOperationException(why);
+            if (source is not (0 or 1) || system.Number("source") != source || scenario.RequiresAc && source != 1)
+                throw new InvalidOperationException(T("Power source is unknown, changed, or incompatible with the scenario.",
+                    "Источник питания неизвестен, изменился или несовместим со сценарием."));
         }
-        else incomplete.Add(requiresNetworkPower
-            ? T("AC power was removed during application.", "Во время применения отключили питание от сети.")
-            : T("Cooling, GPU boost and keyboard require firmware access.",
-                "Охлаждение, ускорение GPU и подсветка требуют доступа к оборудованию."));
 
-        try { telemetry = await backend.CallAsync("sample"); }
-        catch (Exception error) { incomplete.Add($"{T("Read-back", "Чтение параметров")} · {error.Message}"); }
+        async Task ReadCoolingAsync()
+        {
+            telemetry = await backend.CallAsync("sample");
+            confirmedFanMode = telemetry.Text("mode");
+        }
+
+        void CheckCooling(bool requireSpinup)
+        {
+            if (telemetry.Text("mode") != scenario.Fan)
+                throw new InvalidOperationException(T("Read-back did not confirm the cooling mode.", "Чтение не подтвердило режим охлаждения."));
+            if (requireSpinup && !ScenarioHasFreshSpinup(telemetry)) throw new InvalidOperationException(spinupRequired);
+        }
+
+        async Task SetAsync(string operation, object value)
+        {
+            submitted = true;
+            var data = await backend.CallAsync(operation, value);
+            if (operation is "power" or "temperature") system = data;
+        }
+
+        void Confirm(string name) => results[name] = submitted
+            ? T("Applied and confirmed.", "Применено и подтверждено.")
+            : T("Already at the requested value.", "Запрошенное значение уже установлено.");
+
+        try
+        {
+            await ReadSystemAsync();
+            source = system.Number("source");
+            CheckPreconditions();
+            int[] requested = ScenarioPowerPreset(scenario) ?? throw new InvalidOperationException(T(
+                "The provider did not supply this Windows power preset.", "Провайдер не предоставил этот профиль питания Windows."));
+            await ReadCoolingAsync();
+            if (telemetry.Text("mode") is null || telemetry.Flag("boost") is null ||
+                ScenarioPowerValues(system) is null || system.Text("plan") is null)
+                throw new InvalidOperationException(T("A required baseline value could not be read.", "Не удалось прочитать обязательное исходное значение."));
+
+            string? originalPlan = system.Text("plan_id") ?? system.Text("plan");
+            int[]? originalPower = ScenarioPowerValues(system);
+            int? originalColor = system.Number("temperature");
+            bool mayRaisePower = ScenarioSafety.MayRaisePower(originalPower, requested) ||
+                scenario.Nvidia && telemetry.Flag("boost") != true;
+            if (mayRaisePower && scenario.Fan != "Maximum" &&
+                (telemetry.Text("mode") != scenario.Fan || !ScenarioHasFreshSpinup(telemetry)))
+                throw new InvalidOperationException(spinupRequired);
+
+            step = cooling;
+            await ReadSystemAsync();
+            CheckPreconditions();
+            if (telemetry.Text("mode") != scenario.Fan) await SetAsync("fan", scenario.Fan);
+            await ReadCoolingAsync();
+            CheckCooling(false);
+            Confirm(step);
+
+            step = boost;
+            submitted = false;
+            await ReadSystemAsync();
+            CheckPreconditions();
+            await ReadCoolingAsync();
+            if (telemetry.Flag("boost") != scenario.Nvidia)
+            {
+                CheckCooling(scenario.Nvidia);
+                await ReadSystemAsync();
+                CheckPreconditions();
+                CheckCooling(scenario.Nvidia);
+                await SetAsync("boost", scenario.Nvidia);
+                await ReadCoolingAsync();
+            }
+            if (telemetry.Flag("boost") != scenario.Nvidia)
+                throw new InvalidOperationException(T("Read-back did not confirm Dynamic Boost.", "Чтение не подтвердило Dynamic Boost."));
+            Confirm(step);
+
+            step = power;
+            submitted = false;
+            await ReadCoolingAsync();
+            await ReadSystemAsync();
+            CheckPreconditions();
+            int[]? before = ScenarioPowerValues(system);
+            if ((system.Text("plan_id") ?? system.Text("plan")) != originalPlan ||
+                before is null || originalPower is null || !before.SequenceEqual(originalPower))
+                throw new InvalidOperationException(T("The active power scheme changed after preflight.",
+                    "Активная схема питания изменилась после предварительной проверки."));
+            if (!before.SequenceEqual(requested))
+            {
+                CheckCooling(ScenarioSafety.MayRaisePower(before, requested));
+                await SetAsync("power", requested);
+            }
+            if (ScenarioPowerValues(system)?.SequenceEqual(requested) != true || system.Text("plan") is null ||
+                submitted && system.Flag("managed_plan") != true)
+                throw new InvalidOperationException(T("Read-back did not confirm the active power plan and AC/DC values.",
+                    "Чтение не подтвердило активную схему питания и значения для сети и батареи."));
+            string? plan = system.Text("plan_id") ?? system.Text("plan");
+            Confirm(step);
+
+            step = color;
+            submitted = false;
+            await ReadSystemAsync();
+            CheckPreconditions();
+            if (system.Number("temperature") != originalColor && system.Number("temperature") != scenario.Kelvin)
+                throw new InvalidOperationException(T("The display color changed after preflight.",
+                    "Цвет дисплея изменился после предварительной проверки."));
+            if (system.Number("temperature") != scenario.Kelvin) await SetAsync("temperature", scenario.Kelvin);
+            if (system.Number("temperature") != scenario.Kelvin)
+                throw new InvalidOperationException(T("Read-back did not confirm the display color.", "Чтение не подтвердило цвет дисплея."));
+            Confirm(step);
+
+            step = T("Final verification", "Итоговая проверка");
+            submitted = false;
+            await ReadCoolingAsync();
+            await ReadSystemAsync();
+            CheckPreconditions();
+            CheckCooling(false);
+            if ((system.Text("plan_id") ?? system.Text("plan")) != plan || ScenarioPowerValues(system)?.SequenceEqual(requested) != true ||
+                system.Number("temperature") != scenario.Kelvin || telemetry.Flag("boost") != scenario.Nvidia)
+                throw new InvalidOperationException(T("A required setting changed during the operation.", "Во время операции изменился обязательный параметр."));
+            SaveSetting("LastScenario", index);
+            complete = true;
+        }
+        catch (Exception error)
+        {
+            string status = submitted
+                ? T("Awaiting reconciliation. Read the current setting before retrying.",
+                    "Результат требует сверки. Перед повтором прочитайте текущее значение.")
+                : T("Blocked or failed.", "Заблокировано или завершилось ошибкой.");
+            results[step] = $"{status} {error.Message}";
+        }
         scenarioRevision++;
-        if (incomplete.Count == 0) SaveSetting("LastScenario", index);
-        result.Text = incomplete.Count == 0
+        result.Text = (complete
             ? T($"{ScenarioName(scenario)} applied.", $"Сценарий «{ScenarioName(scenario)}» применён.")
-            : T($"{ScenarioName(scenario)} · check the following settings.", $"Сценарий «{ScenarioName(scenario)}» · проверьте настройки ниже.") +
-                "\n" + string.Join('\n', incomplete);
-        if (page != Page.General) Report(result.Text, incomplete.Count > 0);
+            : T($"{ScenarioName(scenario)} did not complete.", $"Сценарий «{ScenarioName(scenario)}» не завершён.")) +
+            "\n" + string.Join('\n', results.Select(item => $"{item.Key} · {item.Value}")) +
+            "\n" + T("Keyboard backlight · optional, skipped because the lighting operation is unqualified.",
+                "Подсветка клавиатуры · необязательно, пропущено до квалификации операции.");
+        if (page != Page.General) Report(result.Text, !complete);
     });
 }
