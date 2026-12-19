@@ -489,7 +489,11 @@ internal sealed partial class MainWindow : Window
         {
             case "machine":
                 machine = data;
-                if (!smoke && machine.Flag("connected") == true) lease.Start();
+                if (!smoke && machine.Flag("connected") == true)
+                {
+                    lease.Interval = TimeSpan.FromSeconds(machine.Flag("curveQualified") == true && machine.Flag("writable") == true ? 2 : 15);
+                    lease.Start();
+                }
                 else lease.Stop();
                 if (machine.Flag("connected") != true)
                 {

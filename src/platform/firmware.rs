@@ -485,20 +485,12 @@ fn check_saved_curve(expected: &Curve, read: impl FnOnce() -> Result<Curve>) -> 
     Ok(())
 }
 
-// A single EC poll can straddle a fan start or miss a WMI response.
-// Never defer a temperature limit, even if another field is unavailable.
-fn curve_heat(t: &Telemetry) -> Option<&'static str> {
-    if t.cpu.is_some_and(|v| v >= 90) {
-        Some("CPU ≥ 90 °C")
-    } else if t.gpu.is_some_and(|v| v >= 85) {
-        Some("GPU ≥ 85 °C")
-    } else {
-        None
-    }
+fn curve_heat(t: &Telemetry) -> bool {
+    t.cpu.is_some_and(|v| v >= 90) || t.gpu.is_some_and(|v| v >= 85)
 }
 
-fn curve_fault(t: &Telemetry) -> Option<&'static str> {
-    curve_heat(t).or(match (t.cpu, t.gpu, t.rpm1, t.rpm2) {
+fn sensor_fault(t: &Telemetry) -> Option<&'static str> {
+    match (t.cpu, t.gpu, t.rpm1, t.rpm2) {
         (None | Some(0), _, _, _) => Some("CPU sensor unavailable / Нет температуры CPU"),
         (_, None | Some(0), _, _) => Some("GPU sensor unavailable / Нет температуры GPU"),
         (_, _, None | Some(10001..), _) => Some("RPM 1 unavailable / Нет данных тахометра 1"),
@@ -506,32 +498,87 @@ fn curve_fault(t: &Telemetry) -> Option<&'static str> {
         (Some(65..), _, Some(0), _) => Some("Fan 1 stopped / Вентилятор 1 не вращается"),
         (_, Some(65..), _, Some(0)) => Some("Fan 2 stopped / Вентилятор 2 не вращается"),
         _ => None,
-    })
+    }
 }
 
+// Activating an untested draft while hot is still disallowed. Running a
+// previously confirmed curve uses the separate thermal guard below.
 fn curve_feedback(t: &Telemetry) -> bool {
-    curve_fault(t).is_none()
+    !curve_heat(t) && sensor_fault(t).is_none()
 }
 
-fn monitor_curve(mut read: impl FnMut(Duration) -> Telemetry) -> std::result::Result<(), String> {
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum CurveAction {
+    Hold,
+    Force,
+    Release,
+}
+
+fn curve_action(t: &Telemetry, forced: bool) -> std::result::Result<CurveAction, &'static str> {
+    let expected = if forced { Mode::Maximum } else { Mode::Curve };
+    match t.mode {
+        Some(mode) if mode == expected => (),
+        None => return Err("Mode unavailable / Режим не прочитан"),
+        _ => return Err("Mode changed / Режим изменился"),
+    }
+    let full = t.duty1 == Some(100) && t.duty2 == Some(100);
+    if !forced && curve_heat(t) && !full {
+        // A missing value alone is not evidence that PWM is below maximum.
+        if !matches!(t.duty1, Some(0..=99)) && !matches!(t.duty2, Some(0..=99)) {
+            return Err("Missing PWM feedback / Нет данных ШИМ");
+        }
+        // A fan may be starting from a zero-duty point. Verify both after the write.
+        return Ok(CurveAction::Force);
+    }
+    if let Some(reason) = sensor_fault(t) {
+        return Err(reason);
+    }
+    if forced {
+        if !full || both_running(t.rpm1, t.rpm2) != Some(true) {
+            return Err(
+                "Full fan duty not confirmed / Не подтверждены 100% ШИМ и вращение обоих вентиляторов",
+            );
+        }
+        // Five-degree hysteresis on both independent channels.
+        if matches!((t.cpu, t.gpu), (Some(1..=85), Some(1..=80))) {
+            return Ok(CurveAction::Release);
+        }
+    }
+    Ok(CurveAction::Hold)
+}
+
+// A fresh sample is required because a full indexed read on FB0F takes seconds.
+fn confirm_release(
+    table: &Curve,
+    read_table: impl FnOnce() -> Result<Curve>,
+    poll: impl FnOnce() -> io::Result<CurveAction>,
+) -> Result<bool> {
+    check_saved_curve(table, read_table)?;
+    Ok(poll()? == CurveAction::Release)
+}
+
+fn monitor_curve(
+    forced: bool,
+    mut read: impl FnMut(Duration) -> Telemetry,
+) -> std::result::Result<CurveAction, String> {
     const DELAYS: [u64; 3] = [0, 150, 350];
     for (index, delay_ms) in DELAYS.into_iter().enumerate() {
         let t = read(Duration::from_millis(delay_ms));
-        let reason = curve_fault(&t).or(match t.mode {
-            Some(Mode::Curve) => None,
-            None => Some("Mode unavailable / Режим не прочитан"),
-            _ => Some("Mode changed / Режим изменился"),
-        });
-        let Some(reason) = reason else { return Ok(()) };
-        if curve_heat(&t).is_some() || index + 1 == DELAYS.len() {
+        let reason = match curve_action(&t, forced) {
+            Ok(action) => return Ok(action),
+            Err(reason) => reason,
+        };
+        if index + 1 == DELAYS.len() {
             let value = |v: Option<u16>| v.map_or_else(|| "—".into(), |n| n.to_string());
             let mode = t.mode.map_or_else(|| "—".into(), |m| format!("{m:?}"));
             return Err(format!(
-                "{reason}. CPU {} °C, GPU {} °C, RPM 1/2 {}/{}, {mode} (×{}).",
+                "{reason}. CPU {} °C, GPU {} °C, RPM 1/2 {}/{}, PWM {}/{}%, {mode} (×{}).",
                 value(t.cpu),
                 value(t.gpu),
                 value(t.rpm1),
                 value(t.rpm2),
+                value(t.duty1),
+                value(t.duty2),
                 index + 1
             ));
         }
@@ -678,6 +725,46 @@ impl FanState {
             (0, 1, 0, 0, _) => Mode::Curve,
             _ => Mode::Other,
         }
+    }
+}
+
+// Keep Step enabled. Unlike selecting Turbo, this must not touch the EC table,
+// Auto/Step flags, thermal policy, or the user's saved choice.
+fn set_curve_override(
+    enable: bool,
+    write: impl Fn(&str, u8) -> Result<()>,
+    read_speed: impl Fn() -> Result<u16>,
+    mode: impl Fn() -> Result<Mode>,
+) -> Result<()> {
+    let (from, to) = if enable {
+        (Mode::Curve, Mode::Maximum)
+    } else {
+        (Mode::Maximum, Mode::Curve)
+    };
+    if mode()? != from {
+        return Err(io::Error::other("Cooling ownership changed before PWM override").into());
+    }
+    if enable {
+        write("SetFixedFanSpeed", MAX_DUTY)?;
+        write("SetGPUFanDuty", MAX_DUTY)?;
+        if read_speed()? != u16::from(MAX_DUTY) || mode()? != Mode::Curve {
+            return Err(io::Error::other("Full PWM target not confirmed").into());
+        }
+    }
+    write("SetFixedFanStatus", u8::from(enable))?;
+    if mode()? != to {
+        return Err(io::Error::other("PWM override flag not confirmed").into());
+    }
+    Ok(())
+}
+
+fn duty_percent(raw: u16) -> Option<u16> {
+    let max = u16::from(MAX_DUTY);
+    // 228/229 rounds to 100%, but only a real 229 may suppress a thermal override.
+    match raw.cmp(&max) {
+        std::cmp::Ordering::Greater => None,
+        std::cmp::Ordering::Equal => Some(100),
+        std::cmp::Ordering::Less => Some(((raw * 100 + max / 2) / max).min(99)),
     }
 }
 
@@ -983,6 +1070,87 @@ impl Firmware {
         )
     }
 
+    fn verify_maximum(&self) -> Result<()> {
+        let mut consecutive = 0;
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(450));
+            let sample = self.guard_sample(true);
+            if sample.mode != Some(Mode::Maximum) || sample.cpu.is_none() || sample.gpu.is_none() {
+                return Err(io::Error::other("Maximum lost mode or temperature feedback").into());
+            }
+            if sample.duty1 == Some(100)
+                && sample.duty2 == Some(100)
+                && both_running(sample.rpm1, sample.rpm2) == Some(true)
+            {
+                consecutive += 1;
+                if consecutive >= 2 {
+                    break;
+                }
+            } else {
+                consecutive = 0;
+            }
+        }
+        if consecutive < 2 {
+            return Err(io::Error::other(
+                "Maximum flag set, but both fans did not confirm rotation",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn guard_curve(&self, selection: &mut SelectedCooling) -> Result<()> {
+        let poll = |forced| {
+            monitor_curve(forced, |delay| {
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                self.guard_sample(forced)
+            })
+            .map_err(io::Error::other)
+        };
+        let enable = match poll(selection.forced)? {
+            CurveAction::Hold => return Ok(()),
+            CurveAction::Force => true,
+            CurveAction::Release => false,
+        };
+        self.authorize()?;
+        if !self.maximum_supported() {
+            return Err(io::Error::other("Missing PWM control or feedback").into());
+        }
+        let (from, to) = if enable {
+            (Mode::Curve, Mode::Maximum)
+        } else {
+            // Keep 100% active through the entire indexed read. A new rise cancels release.
+            let table = selection
+                .curve
+                .as_ref()
+                .ok_or_else(|| io::Error::other(CURVE_BLOCKED))?;
+            if !confirm_release(table, || self.read_curve(), || poll(true))? {
+                return Ok(());
+            }
+            (Mode::Maximum, Mode::Curve)
+        };
+        if recovery::current()? != State::Owned(from) || self.fan_state()?.mode() != from {
+            return Err(
+                io::Error::other("Cooling ownership changed during thermal control").into(),
+            );
+        }
+        recovery::begin(from, to)?;
+        set_curve_override(
+            enable,
+            |name, value| self.write(name, value),
+            || self.read("GetFixedFanSpeed"),
+            || Ok(self.fan_state()?.mode()),
+        )?;
+        if enable {
+            self.verify_maximum()?;
+        }
+        recovery::record(State::Owned(to))?;
+        selection.forced = enable;
+        Ok(())
+    }
+
     fn change_fan(&self, request: FanRequest) -> Result<Mode> {
         self.authorize()?;
         self.writer()?.needs(COOLING_METHODS)?;
@@ -1050,33 +1218,7 @@ impl Firmware {
                 }
             }
             if mode == Mode::Maximum {
-                let mut consecutive = 0;
-                for _ in 0..10 {
-                    thread::sleep(Duration::from_millis(450));
-                    let sample = self.telemetry();
-                    if sample.mode != Some(Mode::Maximum)
-                        || sample.cpu.is_none()
-                        || sample.gpu.is_none()
-                    {
-                        return Err(
-                            io::Error::other("Maximum lost mode or temperature feedback").into(),
-                        );
-                    }
-                    if sample.spinup == Some(true) {
-                        consecutive += 1;
-                        if consecutive >= 2 {
-                            break;
-                        }
-                    } else {
-                        consecutive = 0;
-                    }
-                }
-                if consecutive < 2 {
-                    return Err(io::Error::other(
-                        "Maximum flag set, but both fans did not confirm rotation",
-                    )
-                    .into());
-                }
+                self.verify_maximum()?;
             }
             if mode == Mode::Normal {
                 recovery::clear()?;
@@ -1149,11 +1291,7 @@ impl Firmware {
     }
 
     fn duty(&self, method: &str) -> Option<u16> {
-        let raw = self
-            .read(method)
-            .ok()
-            .filter(|v| *v <= u16::from(MAX_DUTY))?;
-        Some((raw * 100 + u16::from(MAX_DUTY) / 2) / u16::from(MAX_DUTY))
+        duty_percent(self.read(method).ok()?)
     }
 
     fn cooling_sample(&self) -> Telemetry {
@@ -1181,21 +1319,26 @@ impl Firmware {
         }
     }
 
+    fn guard_sample(&self, include_duty: bool) -> Telemetry {
+        let mut t = self.cooling_sample();
+        if include_duty || curve_heat(&t) {
+            t.duty1 = self.duty("GetCPUFanDuty");
+            t.duty2 = self.duty("GetGPUFanDuty");
+        }
+        t
+    }
+
     fn telemetry(&self) -> Telemetry {
-        let cooling = self.cooling_sample();
-        let duty1 = self.duty("GetCPUFanDuty");
-        let duty2 = self.duty("GetGPUFanDuty");
+        let cooling = self.guard_sample(true);
         Telemetry {
             spinup: if cooling.mode == Some(Mode::Maximum)
-                && duty1 == Some(100)
-                && duty2 == Some(100)
+                && cooling.duty1 == Some(100)
+                && cooling.duty2 == Some(100)
             {
                 both_running(cooling.rpm1, cooling.rpm2)
             } else {
                 None
             },
-            duty1,
-            duty2,
             boost: self.boost_enabled().ok(),
             charge: self.charge_limit_value(),
             ..cooling
@@ -1205,6 +1348,8 @@ impl Firmware {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Telemetry {
+    #[serde(default)]
+    pub thermal_override: bool,
     pub spinup: Option<bool>,
     pub sampled_at_ms: Option<u64>,
     pub cpu: Option<u16>,
@@ -1363,12 +1508,18 @@ fn machine() -> Result<Identity> {
 }
 
 #[derive(Default)]
-struct SelectedCooling(Option<Mode>, Option<Curve>);
+struct SelectedCooling {
+    mode: Option<Mode>,
+    curve: Option<Curve>,
+    // Only the physical Fixed flag changes. Never persist this bit as a user selection.
+    forced: bool,
+}
 
 impl SelectedCooling {
     fn preferences(&mut self, preferred: &Preferences) {
-        self.1 = preferred.curve.filter(resumable_curve);
-        self.0 = preferred
+        self.forced = false;
+        self.curve = preferred.curve.filter(resumable_curve);
+        self.mode = preferred
             .cooling
             .filter(|m| matches!(m, Mode::Normal | Mode::Gaming | Mode::Eco | Mode::Curve));
     }
@@ -1376,24 +1527,47 @@ impl SelectedCooling {
     fn request(&self, mode: Mode) -> Result<FanRequest> {
         if mode == Mode::Curve {
             return self
-                .1
+                .curve
                 .map(FanRequest::Resume)
                 .ok_or_else(|| io::Error::other(CURVE_BLOCKED).into());
         }
         Ok(FanRequest::Select(mode))
     }
     fn record(&mut self, mode: Mode) -> Mode {
-        self.0 = Some(mode);
+        self.forced = false;
+        self.mode = Some(mode);
         mode
     }
 
+    fn logical_mode(&self, physical: Mode) -> Mode {
+        if self.forced && physical == Mode::Maximum {
+            Mode::Curve
+        } else {
+            physical
+        }
+    }
+    fn display(&self, mut t: Telemetry) -> Telemetry {
+        if self.forced && t.mode == Some(Mode::Maximum) {
+            t.thermal_override = true;
+            t.mode = Some(Mode::Curve);
+        }
+        t
+    }
+    fn cycle(&self) -> FanRequest {
+        if self.forced {
+            FanRequest::Select(Mode::Curve.next_for_hotkey())
+        } else {
+            FanRequest::Cycle(self.curve)
+        }
+    }
     fn if_changed(&self, actual: Mode) -> Option<Mode> {
-        self.0.filter(|&selected| actual != selected)
+        self.mode
+            .filter(|&selected| self.logical_mode(actual) != selected)
     }
 }
 
 fn sync_cooling(f: &Firmware, saved: &SelectedCooling) -> Result<()> {
-    if saved.0.is_some()
+    if saved.mode.is_some()
         && let Some(mode) = saved.if_changed(f.fan_state()?.mode())
     {
         if mode != Mode::Normal {
@@ -1712,9 +1886,13 @@ fn handle(
                 Command::ApplyPreferences(preferred) => Some(preferred),
                 _ => None,
             };
+            if selected_cooling.forced {
+                // A power-source notification or repeated preference sync must not drop the override.
+                return Ok(Reply::Done);
+            }
             if let Some(preferred) = preferred {
                 selected_cooling.preferences(&preferred);
-                let restore = if selected_cooling.0 == Some(Mode::Curve) {
+                let restore = if selected_cooling.mode == Some(Mode::Curve) {
                     selected_cooling
                         .request(Mode::Curve)
                         .and_then(|req| f.change_fan(req))
@@ -1723,7 +1901,7 @@ fn handle(
                     sync_cooling(f, selected_cooling)
                 };
                 if let Err(error) = restore {
-                    selected_cooling.0 = None;
+                    selected_cooling.mode = None;
                     return Err(error);
                 }
                 if preferred.boost == Some(false) && f.boost_enabled().ok() == Some(true) {
@@ -1750,12 +1928,11 @@ fn handle(
             if let Some(f) = firmware.as_ref() {
                 f.check_for_conflicts()?;
             }
-            return Ok(Reply::Telemetry(
-                firmware
-                    .as_ref()
-                    .map(Firmware::telemetry)
-                    .unwrap_or_default(),
-            ));
+            let sample = firmware
+                .as_ref()
+                .map(Firmware::telemetry)
+                .unwrap_or_default();
+            return Ok(Reply::Telemetry(selected_cooling.display(sample)));
         }
         Command::Disks => return Ok(Reply::Disks(devices::disks()?)),
         Command::Lighting(change) => {
@@ -1817,15 +1994,11 @@ fn handle(
                 )
                 .into());
             }
-            if selected_cooling.0 == Some(Mode::Curve)
-                && let Err(reason) = monitor_curve(|delay| {
-                    if !delay.is_zero() {
-                        thread::sleep(delay);
-                    }
-                    f.cooling_sample()
-                })
+            if selected_cooling.mode == Some(Mode::Curve)
+                && let Err(reason) = f.guard_curve(selected_cooling)
             {
-                selected_cooling.0 = None;
+                selected_cooling.mode = None;
+                selected_cooling.forced = false;
                 f.restore_owned().map_err(|error| io::Error::other(format!(
                     "{reason} Cooling recovery failed / Возврат охлаждения не подтверждён. {error}"
                 )))?;
@@ -1847,6 +2020,15 @@ fn handle(
             if mode != Mode::Normal {
                 f.authorize()?;
             }
+            if selected_cooling.forced && mode == Mode::Curve {
+                if curve.is_some() {
+                    return Err(io::Error::other("Wait for cooling before editing / Дождитесь охлаждения перед записью точек").into());
+                }
+                if f.fan_state()?.mode() != Mode::Maximum {
+                    return Err(io::Error::other("PWM override no longer active").into());
+                }
+                return Ok(Reply::Done);
+            }
             let request = match curve {
                 Some((baseline, draft)) => FanRequest::EditCurve { baseline, draft },
                 None => selected_cooling.request(mode)?,
@@ -1855,21 +2037,26 @@ fn handle(
                 Ok(mode) => mode,
                 Err(err) => {
                     // A stale draft has not changed the running mode. Keep monitoring it.
-                    if f.fan_state().ok().map(FanState::mode) != selected_cooling.0 {
-                        selected_cooling.0 = None;
+                    if f.fan_state()
+                        .ok()
+                        .map(|state| selected_cooling.logical_mode(state.mode()))
+                        != selected_cooling.mode
+                    {
+                        selected_cooling.forced = false;
+                        selected_cooling.mode = None;
                     }
                     return Err(err);
                 }
             };
             selected_cooling.record(applied).save()?;
             if let Some((_, draft)) = curve {
-                selected_cooling.1 = Some(draft);
+                selected_cooling.curve = Some(draft);
                 return Ok(Reply::CurveApplied(draft));
             }
         }
         Command::FanKey => {
             f.authorize()?;
-            let request = f.change_fan(FanRequest::Cycle(selected_cooling.1));
+            let request = f.change_fan(selected_cooling.cycle());
             if request.is_err() {
                 *selected_cooling = SelectedCooling::default();
             }
@@ -1889,7 +2076,10 @@ fn handle(
             f.authorize()?;
             f.write("SetBrightnessOff", 1)?;
         }
-        Command::Safe => f.restore_owned()?,
+        Command::Safe => {
+            f.restore_owned()?;
+            *selected_cooling = SelectedCooling::default();
+        }
         Command::Quit
         | Command::SyncCooling
         | Command::HardwareAccess(_)
@@ -2090,7 +2280,7 @@ mod tests {
         assert_eq!(selection.if_changed(confirmed), None);
         assert_eq!(selection.if_changed(Mode::Eco), Some(Mode::Curve));
         assert_eq!(
-            FanRequest::Cycle(selection.1)
+            FanRequest::Cycle(selection.curve)
                 .resolve(Mode::Maximum, true, || Ok(table))
                 .unwrap(),
             Mode::Curve
@@ -2154,7 +2344,7 @@ mod tests {
             boost: None,
             charge_limit: None,
         });
-        assert_eq!(selection.0, None);
+        assert_eq!(selection.mode, None);
     }
 
     #[test]
@@ -2194,7 +2384,7 @@ mod tests {
     #[test]
     fn healthy_curve_and_cool_fan_stop_need_one_poll() {
         let mut calls = 0;
-        monitor_curve(|delay| {
+        monitor_curve(false, |delay| {
             assert!(delay.is_zero());
             calls += 1;
             Telemetry {
@@ -2241,17 +2431,17 @@ mod tests {
             },
         ] {
             let mut queue = [glitch, healthy_curve()].into_iter();
-            monitor_curve(|_| queue.next().unwrap()).unwrap();
+            monitor_curve(false, |_| queue.next().unwrap()).unwrap();
             assert!(queue.next().is_none());
         }
         let mut queue = [Telemetry::default(), Telemetry::default(), healthy_curve()].into_iter();
-        monitor_curve(|_| queue.next().unwrap()).unwrap();
+        monitor_curve(false, |_| queue.next().unwrap()).unwrap();
     }
 
     #[test]
     fn curve_monitor_reports_persistent_failure_without_combining_samples() {
         let mut delays = vec![];
-        let error = monitor_curve(|delay| {
+        let error = monitor_curve(false, |delay| {
             delays.push(delay.as_millis());
             if delays.len() == 2 {
                 Telemetry {
@@ -2269,13 +2459,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(delays, [0, 150, 350]);
         assert!(error.contains("Fan 2") && error.contains("GPU 72 °C") && error.contains("2100/0"));
-        let missing = monitor_curve(|_| Telemetry {
+        let missing = monitor_curve(false, |_| Telemetry {
             rpm1: None,
             ..healthy_curve()
         })
         .unwrap_err();
         assert!(missing.contains("RPM 1 unavailable"));
-        let mode = monitor_curve(|_| Telemetry {
+        let mode = monitor_curve(false, |_| Telemetry {
             mode: Some(Mode::Normal),
             ..healthy_curve()
         })
@@ -2284,26 +2474,244 @@ mod tests {
     }
 
     #[test]
-    fn curve_monitor_never_retries_heat_even_with_partial_data() {
-        let error = monitor_curve(|delay| {
-            assert!(delay.is_zero());
+    fn curve_monitor_forces_immediately_even_during_spinup() {
+        for t in [
             Telemetry {
                 cpu: Some(90),
-                ..Default::default()
-            }
-        })
-        .unwrap_err();
-        assert!(error.contains("CPU ≥ 90"));
-        let mut queue = [
-            Telemetry::default(),
-            Telemetry {
-                gpu: Some(85),
+                rpm1: Some(0),
+                duty1: Some(0),
+                duty2: Some(100),
                 ..healthy_curve()
             },
-        ]
-        .into_iter();
-        let error = monitor_curve(|_| queue.next().unwrap()).unwrap_err();
-        assert!(error.contains("GPU ≥ 85"));
+            Telemetry {
+                gpu: Some(85),
+                duty1: Some(100),
+                duty2: Some(99),
+                ..healthy_curve()
+            },
+            Telemetry {
+                gpu: Some(85),
+                cpu: None,
+                duty2: Some(50),
+                ..healthy_curve()
+            },
+        ] {
+            let mut queue = [t].into_iter();
+            assert_eq!(
+                monitor_curve(false, |delay| {
+                    assert!(delay.is_zero());
+                    queue.next().unwrap()
+                }),
+                Ok(CurveAction::Force)
+            );
+        }
+    }
+
+    fn guarded_sample(cpu: u16, gpu: u16) -> Telemetry {
+        Telemetry {
+            cpu: Some(cpu),
+            gpu: Some(gpu),
+            duty1: Some(100),
+            duty2: Some(100),
+            mode: Some(Mode::Maximum),
+            ..healthy_curve()
+        }
+    }
+
+    #[test]
+    fn full_curve_at_either_limit_requires_no_writes() {
+        for (cpu, gpu) in [(90, 50), (45, 85), (99, 89)] {
+            let t = Telemetry {
+                mode: Some(Mode::Curve),
+                ..guarded_sample(cpu, gpu)
+            };
+            assert_eq!(curve_action(&t, false), Ok(CurveAction::Hold));
+        }
+        assert_eq!(duty_percent(228), Some(99));
+        assert_eq!(duty_percent(229), Some(100));
+        assert_eq!(duty_percent(230), None);
+        for raw in 0..229 {
+            assert!(duty_percent(raw).unwrap() < 100);
+        }
+        let mut t = Telemetry {
+            mode: Some(Mode::Curve),
+            ..guarded_sample(89, 84)
+        };
+        t.duty1 = duty_percent(228);
+        assert_eq!(curve_action(&t, false), Ok(CurveAction::Hold));
+        t.cpu = Some(90);
+        assert_eq!(curve_action(&t, false), Ok(CurveAction::Force));
+        t.duty1 = None;
+        assert!(curve_action(&t, false).is_err());
+    }
+
+    #[test]
+    fn override_stays_latched_until_both_channels_cool() {
+        for (cpu, gpu) in [(90, 85), (89, 84), (86, 40), (50, 81), (85, 81), (86, 80)] {
+            assert_eq!(
+                curve_action(&guarded_sample(cpu, gpu), true),
+                Ok(CurveAction::Hold)
+            );
+        }
+        for (cpu, gpu) in [(85, 80), (70, 75), (60, 42)] {
+            assert_eq!(
+                curve_action(&guarded_sample(cpu, gpu), true),
+                Ok(CurveAction::Release)
+            );
+        }
+        let mut t = guarded_sample(60, 50);
+        t.gpu = None;
+        assert!(curve_action(&t, true).is_err());
+        t.gpu = Some(45);
+        t.rpm2 = Some(0);
+        assert!(curve_action(&t, true).is_err());
+        t.rpm2 = Some(3100);
+        t.duty1 = Some(99);
+        assert!(curve_action(&t, true).is_err());
+    }
+
+    #[test]
+    fn release_rechecks_temperature_and_every_slot_before_clearing_fixed() {
+        let saved = fixture_curve();
+        assert!(confirm_release(&saved, || Ok(saved), || Ok(CurveAction::Release)).unwrap());
+        assert!(!confirm_release(&saved, || Ok(saved), || Ok(CurveAction::Hold)).unwrap());
+        for i in 0..POINTS {
+            let mut changed = saved;
+            changed[i].duty ^= 1;
+            assert!(
+                confirm_release(&saved, || Ok(changed), || panic!("must not release")).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn thermal_cycle_keeps_step_and_avoids_repeated_writes() {
+        use std::cell::{Cell, RefCell};
+        let fixed = Cell::new(0);
+        let speed = Cell::new(0);
+        let log = RefCell::new(Vec::new());
+        let mode = || {
+            Ok(FanState {
+                auto: 0,
+                step: 1,
+                fixed: fixed.get(),
+                thermal: 0,
+                duty: if fixed.get() == 1 { speed.get() } else { 0 },
+            }
+            .mode())
+        };
+        let mut forced = false;
+        for (cpu, pwm, expected) in [
+            (70, 60, false),
+            (90, 72, true),
+            (93, 100, true),
+            (86, 100, true),
+            (85, 100, false),
+            (90, 100, false),
+        ] {
+            let t = Telemetry {
+                mode: Some(mode().unwrap()),
+                duty1: Some(pwm),
+                duty2: Some(pwm),
+                ..guarded_sample(cpu, 45)
+            };
+            let action = curve_action(&t, forced).unwrap();
+            if action != CurveAction::Hold {
+                let enable = action == CurveAction::Force;
+                set_curve_override(
+                    enable,
+                    |name, value| {
+                        log.borrow_mut().push((name.to_owned(), value));
+                        match name {
+                            "SetFixedFanSpeed" => speed.set(value.into()),
+                            "SetGPUFanDuty" => assert_eq!(value, 229),
+                            "SetFixedFanStatus" => fixed.set(value.into()),
+                            _ => panic!("unexpected write"),
+                        }
+                        Ok(())
+                    },
+                    || Ok(speed.get()),
+                    mode,
+                )
+                .unwrap();
+                forced = enable;
+            }
+            assert_eq!(forced, expected);
+        }
+        assert_eq!(mode().unwrap(), Mode::Curve);
+        assert_eq!(
+            *log.borrow(),
+            [
+                ("SetFixedFanSpeed".into(), 229),
+                ("SetGPUFanDuty".into(), 229),
+                ("SetFixedFanStatus".into(), 1),
+                ("SetFixedFanStatus".into(), 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn override_never_enables_unconfirmed_speed_or_releases_another_mode() {
+        assert!(
+            set_curve_override(
+                true,
+                |name, _| {
+                    assert_ne!(name, "SetFixedFanStatus");
+                    Ok(())
+                },
+                || Ok(228),
+                || Ok(Mode::Curve)
+            )
+            .is_err()
+        );
+        assert!(
+            set_curve_override(
+                false,
+                |_, _| panic!("external mode"),
+                || unreachable!(),
+                || Ok(Mode::Gaming)
+            )
+            .is_err()
+        );
+        assert!(
+            set_curve_override(
+                false,
+                |name, value| {
+                    assert_eq!((name, value), ("SetFixedFanStatus", 0));
+                    Ok(())
+                },
+                || unreachable!(),
+                || Ok(Mode::Maximum)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn thermal_override_is_not_a_saved_mode_or_an_extra_hotkey_step() {
+        let mut selected = SelectedCooling {
+            mode: Some(Mode::Curve),
+            curve: Some(fixture_curve()),
+            forced: true,
+        };
+        let display = selected.display(guarded_sample(93, 56));
+        assert_eq!(display.mode, Some(Mode::Curve));
+        assert!(display.thermal_override);
+        assert_eq!(selected.if_changed(Mode::Maximum), None);
+        assert_eq!(selected.mode, Some(Mode::Curve));
+        assert_eq!(
+            selected
+                .cycle()
+                .resolve(Mode::Maximum, true, || unreachable!())
+                .unwrap(),
+            Mode::Gaming
+        );
+        selected.record(Mode::Maximum);
+        assert!(!selected.forced);
+        let display = selected.display(guarded_sample(90, 60));
+        assert_eq!(display.mode, Some(Mode::Maximum));
+        assert!(!display.thermal_override);
+        assert_eq!(selected.curve, Some(fixture_curve()));
     }
 
     #[test]

@@ -492,7 +492,7 @@ impl Bridge {
                     ("machine", self.machine.clone())
                 }
                 Reply::Telemetry(t) => ("telemetry", json!({
-                    "sampledAtMs":t.sampled_at_ms,"spinup":t.spinup,"cpu": t.cpu, "gpu": t.gpu, "rpm1": t.rpm1, "rpm2": t.rpm2, "duty1": t.duty1,
+                    "thermalOverride":t.thermal_override,"sampledAtMs":t.sampled_at_ms,"spinup":t.spinup,"cpu": t.cpu, "gpu": t.gpu, "rpm1": t.rpm1, "rpm2": t.rpm2, "duty1": t.duty1,
                     "duty2": t.duty2, "mode": t.mode.map(|mode| format!("{mode:?}")),
                     "boost": t.boost, "charge": t.charge, "memory": t.memory, "cpu_load": t.cpu_load
                 })),

@@ -188,6 +188,8 @@ internal sealed partial class MainWindow
         {
             string? observedMode = confirmedFanMode ?? telemetry.Text("mode");
             active.Text = ModeName(observedMode);
+            if (observedMode == "Curve" && telemetry.Flag("thermalOverride") == true)
+                active.Text += T(" · Temporary 100% PWM", " · Временно 100% ШИМ");
             if (observedMode == "Maximum")
                 active.Text += " · " + (telemetry.Flag("spinup") switch
                 {
