@@ -1,5 +1,6 @@
 //! Service-owned state. No paths or recovery values are accepted from IPC.
 use super::{firmware::Mode, settings};
+use crate::model::Curve;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -16,6 +17,7 @@ const CONTRACT: &str = "OpenGCC/3 RX5MSE FB0F EC3.11";
 pub enum State {
     Clear,
     Changing { before: Mode, requested: Mode },
+    Editing { baseline: Curve, draft: Curve },
     Owned(Mode),
     Restoring,
 }
@@ -133,6 +135,13 @@ mod tests {
             State::Changing {
                 before: Mode::Normal,
                 requested: Mode::Maximum,
+            },
+            State::Editing {
+                baseline: Curve::default(),
+                draft: [crate::model::FanPoint {
+                    temperature: 100,
+                    duty: 229,
+                }; 15],
             },
             State::Owned(Mode::Gaming),
             State::Restoring,

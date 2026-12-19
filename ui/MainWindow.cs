@@ -310,6 +310,10 @@ internal sealed partial class MainWindow : Window
                 var modes = Pickers(body).Single(picker => Equals(picker.Header, T("Select mode", "Выбор режима")));
                 if (modes.Items.Count != 5 || modes.Items.OfType<ComboBoxItem>().Any(mode => !mode.IsEnabled))
                     throw new InvalidOperationException("The cooling mode list changed on battery.");
+                var apply = availability.Select(x => x.Control).OfType<Button>()
+                    .Single(b => Equals(b.Content, T("Apply curve", "Применить кривую")));
+                if (apply.IsEnabled)
+                    throw new InvalidOperationException("Curve writes must be disabled on battery.");
             }
         }
         page = Page.General;

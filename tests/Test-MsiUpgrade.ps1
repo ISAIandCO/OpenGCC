@@ -24,6 +24,7 @@ function Invoke-ServicePackage([string]$Action, [string]$Package) {
     }
 }
 $versions = [ordered]@{
+    '0.5.1' = '97a9042e01b0ddcb9b5f56ff52eb0be36f2dfb5e6d452834569be568534aeff7'
     '0.4.6' = 'feb9754d50a50481e10718fb6870cba1f3c1c61433b6ca37b61465127ff75f1d'
     '0.5.0' = '7563f6132ba242661712e0945f2b02b8d0102f175554fc9f03ee0c6e446bb1f5'
 }

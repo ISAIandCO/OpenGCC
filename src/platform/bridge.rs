@@ -214,7 +214,7 @@ impl Bridge {
             .baseline
             .zip(self.draft)
             .is_some_and(|(before, after)| valid_curve_edit(&before, &after));
-        json!({"points": points, "applicable": false,
+        json!({"points": points, "applicable": self.capabilities.curve && self.capabilities.curve_write && valid && self.baseline != self.draft,
             "editable": baseline_len.is_some(), "valid": valid})
     }
 
@@ -355,7 +355,11 @@ impl Bridge {
             "curve" => Command::Curve,
             "curveSet" => {
                 let (before, after) = self.baseline.zip(self.draft).ok_or_else(invalid)?;
-                if before == after || !valid_curve_edit(&before, &after) {
+                if !self.capabilities.curve
+                    || !self.capabilities.curve_write
+                    || before == after
+                    || !valid_curve_edit(&before, &after)
+                {
                     return Err(io::Error::other(
                         "The draft does not satisfy the fan table format",
                     )

@@ -41,7 +41,7 @@ jobs:
         shell: pwsh
         run: |
           $tests = cargo test --locked -- --list
-          if ($LASTEXITCODE -ne 0 -or @($tests -match ': test$').Count -lt 41) { throw 'Missing Rust test cases' }
+          if ($LASTEXITCODE -ne 0 -or @($tests -match ': test$').Count -lt 44) { throw 'Missing Rust test cases' }
           $tests
       - run: cargo test --locked
       - name: Windows identity and firmware exclusions

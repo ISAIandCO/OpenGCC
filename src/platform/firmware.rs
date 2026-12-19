@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::System::{
     Variant::VARIANT,
     Wmi::{CIM_UINT8, CIM_UINT16, IWbemQualifierSet},
@@ -19,7 +19,7 @@ use wmi::{IWbemClassWrapper, Variant, WMIConnection};
 
 use super::devices::{self, Disk};
 use super::recovery::{self, State};
-use super::{WM_WORK, lighting, settings};
+use super::{WM_WORK, lighting, power, settings};
 use crate::model::{
     Curve, FanPoint, FirmwareProfile, MAX_DUTY, POINTS, curve_len, valid_curve_edit,
 };
@@ -102,6 +102,8 @@ pub struct FirmwareCapabilities {
     pub rpm2: bool,
     pub curve_read: bool,
     pub curve: bool,
+    #[serde(default)]
+    pub curve_write: bool,
     pub charge: bool,
     pub boost: bool,
     pub panel_off: bool,
@@ -159,7 +161,7 @@ impl Binding {
             "GetChargePolicy" | "SetChargePolicy" => (100, true),
             "GetChargeStop" | "SetChargeStop" => (101, true),
             "GetStepFanStatus" | "SetStepFanStatus" => (103, true),
-            "GetFanIndexValue" => (104, false),
+            "GetFanIndexValue" | "SetFanIndexValue" => (104, false),
             "GetFixedFanStatus" | "SetFixedFanStatus" => (106, true),
             "GetFixedFanSpeed" | "SetFixedFanSpeed" => (107, true),
             "GetAutoFanStatus" | "SetAutoFanStatus" => (113, false),
@@ -175,7 +177,13 @@ impl Binding {
             return Err(io::Error::other(format!("Unexpected method ID for {name}")).into());
         }
         let byte = CIM_UINT8.0;
-        if name.starts_with("Set") {
+        if name == "SetFanIndexValue" {
+            check_fields(
+                input.as_ref(),
+                &[("Index", byte), ("Temperture", byte), ("Value", byte)],
+            )?;
+            check_fields(output.as_ref(), &[])
+        } else if name.starts_with("Set") {
             check_fields(input.as_ref(), &[("Data", byte)])?;
             if matches!(id, 87 | 231) {
                 check_fields(output.as_ref(), &[])
@@ -403,24 +411,61 @@ impl Mode {
     }
 }
 
-const CURVE_BLOCKED: &str = "Curve: no matching saved table or the thermal checks failed. Read the firmware curve. / Нет совпадающей сохранённой таблицы или не пройдены проверки охлаждения. Считайте кривую из прошивки.";
+const CURVE_BLOCKED: &str = "Missing or invalid saved curve. Read the firmware table. / Нет допустимой сохранённой кривой. Считайте таблицу из прошивки.";
 
-// Resume only the user's previously applied table, never an edited draft.
-// These rejection thresholds are not a model of EC interpolation.
 fn resumable_curve(table: &Curve) -> bool {
-    let Some(len) = curve_len(table) else {
-        return false;
-    };
-    let by = |temp, duty| {
-        table[..len]
+    crate::model::can_activate_curve(table)
+}
+
+// A failed write is ambiguous. Only undo values that this transaction could have set.
+fn check_rollback(live: &Curve, before: &Curve, draft: &Curve) -> Result<()> {
+    if !valid_curve_edit(before, draft)
+        || live
             .iter()
-            .any(|p| p.temperature <= temp && p.duty >= duty)
-    };
-    by(75, 58)
-        && by(80, 115)
-        && by(85, 226)
-        && table[len - 1..].iter().all(|p| p.duty >= 226)
-        && table.iter().all(|p| p.temperature < 75 || p.duty >= 58)
+            .enumerate()
+            .any(|(i, p)| *p != before[i] && *p != draft[i])
+    {
+        return Err(io::Error::other(
+            "External EC table change. Recovery blocked / Таблица изменена извне, откат остановлен",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn write_changed_slots(
+    before: &Curve,
+    after: &Curve,
+    mut read: impl FnMut(usize) -> Result<FanPoint>,
+    mut write: impl FnMut(usize, FanPoint) -> Result<()>,
+) -> Result<()> {
+    for (i, (&old, &new)) in before.iter().zip(after).enumerate() {
+        if old == new {
+            continue;
+        }
+        if read(i)? != old {
+            return Err(io::Error::other(format!("EC slot {} changed before write", i + 1)).into());
+        }
+        write(i, new)?;
+        // FB0F delays indexed reads. Poll for confirmation without repeating the Set.
+        let deadline = Instant::now() + Duration::from_millis(900);
+        loop {
+            let observed = read(i)?;
+            if observed == new {
+                break;
+            }
+            if observed != old || Instant::now() >= deadline {
+                return Err(io::Error::other(format!("EC slot {} not confirmed", i + 1)).into());
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+    }
+    for (i, &expected) in after.iter().enumerate() {
+        if read(i)? != expected {
+            return Err(io::Error::other(format!("EC table mismatch at slot {}", i + 1)).into());
+        }
+    }
+    Ok(())
 }
 
 fn check_saved_curve(expected: &Curve, read: impl FnOnce() -> Result<Curve>) -> Result<()> {
@@ -482,7 +527,7 @@ impl FanRequest {
             Self::Cycle(_) if current == Mode::Normal && !maximum => Ok(Mode::Gaming),
             Self::Cycle(_) => Ok(current.next_for_hotkey()),
             Self::EditCurve { baseline, draft } => {
-                if !valid_curve_edit(&baseline, &draft) {
+                if !valid_curve_edit(&baseline, &draft) || !resumable_curve(&draft) {
                     return Err(io::Error::other("Invalid draft format").into());
                 }
                 // Compare all 30 bytes, including terminal slots not drawn in the editor.
@@ -499,7 +544,7 @@ impl FanRequest {
                     ))
                     .into());
                 }
-                Err(io::Error::other(CURVE_BLOCKED).into())
+                Ok(Mode::Curve)
             }
         }
     }
@@ -624,6 +669,7 @@ impl Firmware {
             rpm2: has("getRpm2"),
             maximum: cooling && self.maximum_supported(),
             curve_read: has("GetFanIndexValue"),
+            curve_write: writes(&["SetFanIndexValue"]),
             curve: cooling
                 && [
                     "GetFanIndexValue",
@@ -685,7 +731,7 @@ impl Firmware {
         }
         if matches!(
             recovery::current()?,
-            State::Changing { .. } | State::Restoring
+            State::Changing { .. } | State::Editing { .. } | State::Restoring
         ) {
             return Err(io::Error::other(
                 "Cooling reconciliation required. Verify Normal and reconnect.",
@@ -817,8 +863,19 @@ impl Firmware {
                 )
                 .into());
             }
-            recovery::record(State::Restoring)?;
+            // Keep the baseline durable until every slot has been restored.
+            if !matches!(state, State::Editing { .. }) {
+                recovery::record(State::Restoring)?;
+            }
             self.restore_normal()?;
+        }
+        if let State::Editing { baseline, draft } = state {
+            self.check_for_conflicts()?;
+            let live = self.read_curve()?;
+            check_rollback(&live, &baseline, &draft)?;
+            if live != baseline {
+                self.write_curve(&live, &baseline)?;
+            }
         }
         Ok(recovery::clear()?)
     }
@@ -838,10 +895,58 @@ impl Firmware {
         Ok(())
     }
 
+    fn require_curve_power(&self) -> Result<()> {
+        self.check_for_conflicts()?;
+        if !matches!(power::supply(), Some((1, _))) {
+            return Err(
+                io::Error::other("AC power required. / Подключите питание от сети.").into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn write_curve(&self, before: &Curve, after: &Curve) -> Result<()> {
+        let writer = self.writer()?;
+        writer.needs(&["SetFanIndexValue"])?;
+        self.require_curve_power()?;
+        let deadline = Instant::now() + Duration::from_secs(16);
+        write_changed_slots(
+            before,
+            after,
+            |i| self.read_curve_point(i),
+            |i, p| {
+                self.require_curve_power()?;
+                if Instant::now() >= deadline || self.fan_state()?.mode() != Mode::Normal {
+                    return Err(
+                        io::Error::other("EC write interrupted. Check Normal cooling.").into(),
+                    );
+                }
+                writer.call(
+                    &self.wmi,
+                    "SetFanIndexValue",
+                    &[
+                        ("Index", Variant::UI1(i as u8)),
+                        ("Temperture", Variant::UI1(p.temperature)),
+                        ("Value", Variant::UI1(p.duty)),
+                    ],
+                )?;
+                Ok(())
+            },
+        )
+    }
+
     fn change_fan(&self, request: FanRequest) -> Result<Mode> {
         self.authorize()?;
         self.writer()?.needs(COOLING_METHODS)?;
         let old = self.fan_state()?.mode();
+        let edit = match &request {
+            FanRequest::EditCurve { baseline, draft } if baseline != draft => {
+                self.require_curve_power()?;
+                self.writer()?.needs(&["SetFanIndexValue"])?;
+                Some((*baseline, *draft))
+            }
+            _ => None,
+        };
         let mode = request.resolve(old, self.maximum_supported(), || self.read_curve())?;
         if mode == Mode::Curve {
             // Indexed reads can take seconds. Recheck ownership and the live mode before writing.
@@ -871,7 +976,20 @@ impl Firmware {
         }
         recovery::begin(old, mode)?;
         let result = (|| -> Result<()> {
-            if old != mode || mode != Mode::Curve {
+            if let Some((baseline, draft)) = edit {
+                self.require_curve_power()?;
+                if old != Mode::Normal {
+                    self.restore_normal()?;
+                }
+                recovery::record(State::Editing { baseline, draft })?;
+                self.write_curve(&baseline, &draft)?;
+                self.require_curve_power()?;
+                let feedback = self.telemetry();
+                if feedback.mode != Some(Mode::Normal) || !curve_feedback(&feedback) {
+                    return Err(io::Error::other("Cooling feedback lost during update").into());
+                }
+            }
+            if edit.is_some() || old != mode || mode != Mode::Curve {
                 self.set_flags(mode)?;
             }
             if mode == Mode::Curve {
@@ -899,29 +1017,34 @@ impl Firmware {
                     if sample.spinup == Some(true) {
                         consecutive += 1;
                         if consecutive >= 2 {
-                            return Ok(());
+                            break;
                         }
                     } else {
                         consecutive = 0;
                     }
                 }
-                return Err(io::Error::other(
-                    "Maximum flag set, but both fans did not confirm rotation",
-                )
-                .into());
+                if consecutive < 2 {
+                    return Err(io::Error::other(
+                        "Maximum flag set, but both fans did not confirm rotation",
+                    )
+                    .into());
+                }
+            }
+            if mode == Mode::Normal {
+                recovery::clear()?;
+            } else {
+                recovery::record(State::Owned(mode))?;
             }
             Ok(())
         })();
         if let Err(failure) = result {
             self.restore_owned().map_err(|restore| {
-                io::Error::other(format!("{failure}. Normal recovery failed: {restore}"))
+                io::Error::other(format!("{failure}. Cooling recovery failed: {restore}. / Восстановление не завершено. Проверьте питание и подключитесь заново."))
             })?;
+            if edit.is_some() {
+                return Err(io::Error::other(format!("{failure}. Normal restored. / Восстановлен обычный режим. Считайте кривую повторно.")).into());
+            }
             return Err(failure);
-        }
-        if mode == Mode::Normal {
-            recovery::clear()?;
-        } else {
-            recovery::record(State::Owned(mode))?;
         }
         Ok(mode)
     }
@@ -1259,8 +1382,8 @@ impl Preferences {
 fn remember_remote(command: &Command, reply: &Reply) -> io::Result<()> {
     match (command, reply) {
         (Command::Fan(mode, _), Reply::CurveApplied(curve)) => {
-            mode.save()?;
-            save_curve(curve)
+            save_curve(curve)?;
+            mode.save()
         }
         (Command::Fan(mode, _), Reply::Done) | (Command::FanKey, Reply::FanKey(mode)) => {
             mode.save()
@@ -1661,8 +1784,21 @@ fn handle(
                 Some((baseline, draft)) => FanRequest::EditCurve { baseline, draft },
                 None => selected_cooling.request(mode)?,
             };
-            selected_cooling.0 = None;
-            selected_cooling.record(f.change_fan(request)?).save()?;
+            let applied = match f.change_fan(request) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    // A stale draft has not changed the running mode. Keep monitoring it.
+                    if f.fan_state().ok().map(FanState::mode) != selected_cooling.0 {
+                        selected_cooling.0 = None;
+                    }
+                    return Err(err);
+                }
+            };
+            selected_cooling.record(applied).save()?;
+            if let Some((_, draft)) = curve {
+                selected_cooling.1 = Some(draft);
+                return Ok(Reply::CurveApplied(draft));
+            }
         }
         Command::FanKey => {
             f.authorize()?;
@@ -1733,6 +1869,7 @@ mod tests {
             (
                 "OpenGCC_SE4_Set",
                 &[
+                    "SetFanIndexValue",
                     "SetGPUFanDuty",
                     "SetNvThermalTarget",
                     "SetChargePolicy",
@@ -1755,7 +1892,7 @@ mod tests {
                     .validate(method)
                     .unwrap_or_else(|e| panic!("{method}: {e}"));
             }
-            assert!(binding.validate("SetFanIndexValue").is_err());
+            assert!(binding.validate("UnrecognizedOperation").is_err());
         }
     }
 
@@ -1925,10 +2062,10 @@ mod tests {
     }
 
     #[test]
-    fn startup_rejects_corruption_weak_tables_and_automatic_maximum() {
+    fn startup_accepts_full_axes_but_rejects_zero_end_corruption_and_automatic_maximum() {
         let mut weak = fixture_curve();
         for p in &mut weak {
-            p.duty = 1;
+            p.duty = 0;
         }
         assert!(
             FanRequest::Resume(weak)
@@ -1939,7 +2076,7 @@ mod tests {
         for p in &mut late[5..] {
             p.temperature = 100;
         }
-        assert!(!resumable_curve(&late));
+        assert!(resumable_curve(&late));
         let mut corrupt = fixture_curve();
         corrupt[14].duty = 0;
         assert!(!resumable_curve(&corrupt));
@@ -1977,7 +2114,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_hidden_slot_and_low_pwm_are_rejected() {
+    fn stale_hidden_slot_and_zero_terminal_pwm_are_rejected() {
         let mut baseline = [FanPoint {
             temperature: 75,
             duty: 226,
@@ -2000,9 +2137,9 @@ mod tests {
         assert!(err.to_string().contains("[15]"));
         let mut draft = baseline;
         for p in &mut draft {
-            p.duty = 1;
+            p.duty = 0;
         }
-        assert!(valid_curve_edit(&baseline, &draft));
+        assert!(!valid_curve_edit(&baseline, &draft));
         assert!(
             FanRequest::EditCurve { baseline, draft }
                 .resolve(Mode::Normal, true, || Ok(baseline))
@@ -2011,68 +2148,175 @@ mod tests {
     }
 
     #[test]
-    fn simulated_slot_faults_keep_terminal_bytes_and_do_not_rollback_on_dc() {
-        let baseline = std::array::from_fn::<_, POINTS, _>(|i| FanPoint {
-            temperature: if i < 6 { (i as u8 + 1) * 10 } else { 75 },
-            duty: match i {
-                0..=5 => (i as u8 + 1) * 10,
-                6 => 227,
-                _ => 226,
-            },
-        });
-        // Offline model of the retired indexed transaction. No production Set exists.
+    fn curve_edits_use_both_full_axes_and_resume_after_application() {
+        let baseline = fixture_curve();
+        let mut draft = baseline;
+        assert!(crate::model::move_curve_point(
+            &baseline, &mut draft, 0, 0, 0
+        ));
+        assert!(crate::model::move_curve_point(
+            &baseline, &mut draft, 5, 100, MAX_DUTY
+        ));
+        assert_eq!(draft[0], FanPoint::default());
+        assert!(
+            draft[5..]
+                .iter()
+                .all(|p| p.temperature == 100 && p.duty == MAX_DUTY)
+        );
+        assert_eq!(
+            FanRequest::EditCurve { baseline, draft }
+                .resolve(Mode::Normal, true, || Ok(baseline))
+                .unwrap(),
+            Mode::Curve
+        );
+        assert_eq!(
+            FanRequest::Resume(draft)
+                .resolve(Mode::Normal, true, || Ok(draft))
+                .unwrap(),
+            Mode::Curve
+        );
+        // No firmware calls. Exercise every integral UI temperature and percentage.
+        for value in 0..=100u8 {
+            let raw = (f64::from(value) * f64::from(MAX_DUTY) / 100.).round() as u8;
+            let mut table = baseline;
+            for (i, p) in table.iter_mut().enumerate() {
+                *p = if i < 5 {
+                    FanPoint {
+                        temperature: i as u8,
+                        duty: raw,
+                    }
+                } else {
+                    FanPoint {
+                        temperature: 100,
+                        duty: MAX_DUTY,
+                    }
+                };
+            }
+            assert!(valid_curve_edit(&baseline, &table));
+            assert!(resumable_curve(&table));
+            if value <= 95 {
+                for (i, p) in table.iter_mut().take(5).enumerate() {
+                    p.temperature = value + i as u8;
+                }
+            } else {
+                for p in &mut table[5..] {
+                    p.temperature = value;
+                }
+            }
+            assert!(valid_curve_edit(&baseline, &table));
+        }
+    }
+
+    #[test]
+    fn indexed_write_checks_only_changed_slots_then_whole_table() {
+        use std::cell::Cell;
+        let baseline = fixture_curve();
         for count in [0, 1, 9, 15] {
-            let start = std::time::Instant::now();
             let mut draft = baseline;
             for slot in draft.iter_mut().rev().take(count) {
                 slot.duty += 1;
             }
+            let slots = baseline.map(Cell::new);
             let mut reads = 0;
-            let mut sets = 0;
-            let rejected =
-                FanRequest::EditCurve { baseline, draft }.resolve(Mode::Normal, true, || {
-                    reads += POINTS;
-                    Ok(baseline)
-                });
-            assert!(rejected.is_err());
-            assert_eq!(reads, POINTS);
-            let mut simulated = baseline;
-            for (i, (old, new)) in baseline.iter().zip(draft).enumerate() {
-                if *old != new {
-                    simulated[i] = new;
-                    sets += 1;
-                    assert_eq!(simulated[i], new);
+            let mut writes = 0;
+            write_changed_slots(
+                &baseline,
+                &draft,
+                |i| {
                     reads += 1;
-                }
-            }
-            if sets != 0 {
-                reads += POINTS;
-            }
-            assert_eq!(simulated, draft);
-            assert_eq!(sets, count);
-            assert_eq!(reads + sets, if count == 0 { 15 } else { 30 + 2 * count });
-            println!(
-                "synthetic k={count}, reads={reads}, writes={sets}, elapsed={:?}",
-                start.elapsed()
-            );
+                    Ok(slots[i].get())
+                },
+                |i, p| {
+                    assert_ne!(slots[i].get(), p);
+                    writes += 1;
+                    slots[i].set(p);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(writes, count);
+            assert_eq!(reads, POINTS + 2 * count);
+            assert_eq!(slots.map(Cell::into_inner), draft);
         }
-        for cut in 0..=POINTS {
-            let mut interrupted = baseline;
-            for point in interrupted.iter_mut().take(cut) {
-                point.duty += 1;
-            }
-            let mut state = interrupted;
-            for ac in [false, true] {
-                if ac {
-                    for (slot, old) in state.iter_mut().zip(baseline) {
-                        if *slot != old {
-                            *slot = old;
-                        }
-                    }
-                }
-                assert_eq!(state, if ac { baseline } else { interrupted });
-            }
+    }
+
+    #[test]
+    fn interrupted_writes_rollback_only_owned_changes() {
+        use std::cell::Cell;
+        let baseline = fixture_curve();
+        let mut draft = baseline;
+        for p in &mut draft {
+            p.duty += 1;
         }
+        for cut in 0..POINTS {
+            let slots = baseline.map(Cell::new);
+            let read = |i: usize| Ok(slots[i].get());
+            let mut calls = 0;
+            let update = write_changed_slots(&baseline, &draft, read, |i, p| {
+                calls += 1;
+                slots[i].set(p);
+                if i == cut {
+                    return Err(io::Error::other("Lost acknowledgement").into());
+                }
+                Ok(())
+            });
+            assert!(update.is_err());
+            assert_eq!(calls, cut + 1);
+            let live = std::array::from_fn(|i| slots[i].get());
+            check_rollback(&live, &baseline, &draft).unwrap();
+            let denied = write_changed_slots(&live, &baseline, read, |_, _| {
+                Err(io::Error::other("AC disconnected").into())
+            });
+            assert!(denied.is_err());
+            assert_eq!(std::array::from_fn(|i| slots[i].get()), live);
+            write_changed_slots(&live, &baseline, read, |i, p| {
+                slots[i].set(p);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(slots.map(Cell::into_inner), baseline);
+        }
+        let mut foreign = baseline;
+        foreign[14].duty -= 1;
+        assert!(check_rollback(&foreign, &baseline, &draft).is_err());
+        assert!(
+            write_changed_slots(
+                &baseline,
+                &draft,
+                |_| Ok(foreign[14]),
+                |_, _| panic!("stale slot")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn final_readback_detects_unrelated_edits() {
+        let baseline = fixture_curve();
+        let mut draft = baseline;
+        draft[1].duty += 1;
+        let mut reads = 0;
+        let mut writes = 0;
+        let result = write_changed_slots(
+            &baseline,
+            &draft,
+            |i| {
+                reads += 1;
+                if reads == 1 {
+                    return Ok(baseline[i]);
+                }
+                if i == 14 {
+                    return Ok(FanPoint::default());
+                }
+                Ok(draft[i])
+            },
+            |_, _| {
+                writes += 1;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(writes, 1);
     }
 
     #[test]
