@@ -485,10 +485,58 @@ fn check_saved_curve(expected: &Curve, read: impl FnOnce() -> Result<Curve>) -> 
     Ok(())
 }
 
+// A single EC poll can straddle a fan start or miss a WMI response.
+// Never defer a temperature limit, even if another field is unavailable.
+fn curve_heat(t: &Telemetry) -> Option<&'static str> {
+    if t.cpu.is_some_and(|v| v >= 90) {
+        Some("CPU ≥ 90 °C")
+    } else if t.gpu.is_some_and(|v| v >= 85) {
+        Some("GPU ≥ 85 °C")
+    } else {
+        None
+    }
+}
+
+fn curve_fault(t: &Telemetry) -> Option<&'static str> {
+    curve_heat(t).or(match (t.cpu, t.gpu, t.rpm1, t.rpm2) {
+        (None | Some(0), _, _, _) => Some("CPU sensor unavailable / Нет температуры CPU"),
+        (_, None | Some(0), _, _) => Some("GPU sensor unavailable / Нет температуры GPU"),
+        (_, _, None | Some(10001..), _) => Some("RPM 1 unavailable / Нет данных тахометра 1"),
+        (_, _, _, None | Some(10001..)) => Some("RPM 2 unavailable / Нет данных тахометра 2"),
+        (Some(65..), _, Some(0), _) => Some("Fan 1 stopped / Вентилятор 1 не вращается"),
+        (_, Some(65..), _, Some(0)) => Some("Fan 2 stopped / Вентилятор 2 не вращается"),
+        _ => None,
+    })
+}
+
 fn curve_feedback(t: &Telemetry) -> bool {
-    matches!((t.cpu,t.gpu,t.rpm1,t.rpm2),
-        (Some(cpu @ 1..=89),Some(gpu @ 1..=84),Some(a),Some(b))
-            if a <= 10000 && b <= 10000 && (cpu < 65 || a > 0) && (gpu < 65 || b > 0))
+    curve_fault(t).is_none()
+}
+
+fn monitor_curve(mut read: impl FnMut(Duration) -> Telemetry) -> std::result::Result<(), String> {
+    const DELAYS: [u64; 3] = [0, 150, 350];
+    for (index, delay_ms) in DELAYS.into_iter().enumerate() {
+        let t = read(Duration::from_millis(delay_ms));
+        let reason = curve_fault(&t).or(match t.mode {
+            Some(Mode::Curve) => None,
+            None => Some("Mode unavailable / Режим не прочитан"),
+            _ => Some("Mode changed / Режим изменился"),
+        });
+        let Some(reason) = reason else { return Ok(()) };
+        if curve_heat(&t).is_some() || index + 1 == DELAYS.len() {
+            let value = |v: Option<u16>| v.map_or_else(|| "—".into(), |n| n.to_string());
+            let mode = t.mode.map_or_else(|| "—".into(), |m| format!("{m:?}"));
+            return Err(format!(
+                "{reason}. CPU {} °C, GPU {} °C, RPM 1/2 {}/{}, {mode} (×{}).",
+                value(t.cpu),
+                value(t.gpu),
+                value(t.rpm1),
+                value(t.rpm2),
+                index + 1
+            ));
+        }
+    }
+    unreachable!()
 }
 
 enum FanRequest {
@@ -1108,7 +1156,7 @@ impl Firmware {
         Some((raw * 100 + u16::from(MAX_DUTY) / 2) / u16::from(MAX_DUTY))
     }
 
-    fn telemetry(&self) -> Telemetry {
+    fn cooling_sample(&self) -> Telemetry {
         let temp = |method| self.read(method).ok().filter(|v| (1..=115).contains(v));
         let rpm = |method| {
             self.read(method)
@@ -1119,28 +1167,38 @@ impl Firmware {
         let rpm1 = rpm("getRpm1");
         let rpm2 = rpm("getRpm2");
         let mode = self.fan_state().ok().map(FanState::mode);
-        let duty1 = self.duty("GetCPUFanDuty");
-        let duty2 = self.duty("GetGPUFanDuty");
         Telemetry {
             sampled_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .map(|d| d.as_millis() as u64),
-            spinup: if mode == Some(Mode::Maximum) && duty1 == Some(100) && duty2 == Some(100) {
-                both_running(rpm1, rpm2)
-            } else {
-                None
-            },
             cpu: temp("getCpuTemp"),
             gpu: temp("getGpuTemp1"),
             rpm1,
             rpm2,
+            mode,
+            ..Telemetry::default()
+        }
+    }
+
+    fn telemetry(&self) -> Telemetry {
+        let cooling = self.cooling_sample();
+        let duty1 = self.duty("GetCPUFanDuty");
+        let duty2 = self.duty("GetGPUFanDuty");
+        Telemetry {
+            spinup: if cooling.mode == Some(Mode::Maximum)
+                && duty1 == Some(100)
+                && duty2 == Some(100)
+            {
+                both_running(cooling.rpm1, cooling.rpm2)
+            } else {
+                None
+            },
             duty1,
             duty2,
-            mode,
             boost: self.boost_enabled().ok(),
             charge: self.charge_limit_value(),
-            ..Telemetry::default()
+            ..cooling
         }
     }
 }
@@ -1759,13 +1817,22 @@ fn handle(
                 )
                 .into());
             }
-            if selected_cooling.0 == Some(Mode::Curve) {
-                let sample = f.telemetry();
-                if sample.mode != Some(Mode::Curve) || !curve_feedback(&sample) {
-                    selected_cooling.0 = None;
-                    f.restore_owned()?;
-                    return Err(io::Error::other("Curve feedback lost. Normal restored / Потеряна обратная связь. Восстановлен обычный режим").into());
-                }
+            if selected_cooling.0 == Some(Mode::Curve)
+                && let Err(reason) = monitor_curve(|delay| {
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                    f.cooling_sample()
+                })
+            {
+                selected_cooling.0 = None;
+                f.restore_owned().map_err(|error| io::Error::other(format!(
+                    "{reason} Cooling recovery failed / Возврат охлаждения не подтверждён. {error}"
+                )))?;
+                return Err(io::Error::other(format!(
+                    "{reason} Normal restored / Восстановлен стандартный режим"
+                ))
+                .into());
             }
             return Ok(Reply::Heartbeat);
         }
@@ -2111,6 +2178,132 @@ mod tests {
         assert!(!curve_feedback(&t));
         t.cpu = Some(90);
         assert!(!curve_feedback(&t));
+    }
+
+    fn healthy_curve() -> Telemetry {
+        Telemetry {
+            mode: Some(Mode::Curve),
+            cpu: Some(50),
+            gpu: Some(45),
+            rpm1: Some(2100),
+            rpm2: Some(2300),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn healthy_curve_and_cool_fan_stop_need_one_poll() {
+        let mut calls = 0;
+        monitor_curve(|delay| {
+            assert!(delay.is_zero());
+            calls += 1;
+            Telemetry {
+                rpm1: Some(0),
+                rpm2: Some(0),
+                ..healthy_curve()
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn curve_monitor_tolerates_transient_gaps_and_spinup() {
+        for glitch in [
+            Telemetry {
+                cpu: None,
+                ..healthy_curve()
+            },
+            Telemetry {
+                gpu: None,
+                ..healthy_curve()
+            },
+            Telemetry {
+                rpm1: None,
+                ..healthy_curve()
+            },
+            Telemetry {
+                rpm2: None,
+                ..healthy_curve()
+            },
+            Telemetry {
+                mode: None,
+                ..healthy_curve()
+            },
+            Telemetry {
+                mode: Some(Mode::Normal),
+                ..healthy_curve()
+            },
+            Telemetry {
+                cpu: Some(66),
+                rpm1: Some(0),
+                ..healthy_curve()
+            },
+        ] {
+            let mut queue = [glitch, healthy_curve()].into_iter();
+            monitor_curve(|_| queue.next().unwrap()).unwrap();
+            assert!(queue.next().is_none());
+        }
+        let mut queue = [Telemetry::default(), Telemetry::default(), healthy_curve()].into_iter();
+        monitor_curve(|_| queue.next().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn curve_monitor_reports_persistent_failure_without_combining_samples() {
+        let mut delays = vec![];
+        let error = monitor_curve(|delay| {
+            delays.push(delay.as_millis());
+            if delays.len() == 2 {
+                Telemetry {
+                    cpu: None,
+                    ..healthy_curve()
+                }
+            } else {
+                Telemetry {
+                    gpu: Some(72),
+                    rpm2: Some(0),
+                    ..healthy_curve()
+                }
+            }
+        })
+        .unwrap_err();
+        assert_eq!(delays, [0, 150, 350]);
+        assert!(error.contains("Fan 2") && error.contains("GPU 72 °C") && error.contains("2100/0"));
+        let missing = monitor_curve(|_| Telemetry {
+            rpm1: None,
+            ..healthy_curve()
+        })
+        .unwrap_err();
+        assert!(missing.contains("RPM 1 unavailable"));
+        let mode = monitor_curve(|_| Telemetry {
+            mode: Some(Mode::Normal),
+            ..healthy_curve()
+        })
+        .unwrap_err();
+        assert!(mode.contains("Mode changed") && mode.contains("Normal"));
+    }
+
+    #[test]
+    fn curve_monitor_never_retries_heat_even_with_partial_data() {
+        let error = monitor_curve(|delay| {
+            assert!(delay.is_zero());
+            Telemetry {
+                cpu: Some(90),
+                ..Default::default()
+            }
+        })
+        .unwrap_err();
+        assert!(error.contains("CPU ≥ 90"));
+        let mut queue = [
+            Telemetry::default(),
+            Telemetry {
+                gpu: Some(85),
+                ..healthy_curve()
+            },
+        ]
+        .into_iter();
+        let error = monitor_curve(|_| queue.next().unwrap()).unwrap_err();
+        assert!(error.contains("GPU ≥ 85"));
     }
 
     #[test]

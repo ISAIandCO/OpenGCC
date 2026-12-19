@@ -127,7 +127,7 @@ internal sealed partial class MainWindow : Window
             if (checkingLease || !ready || exiting || smoke || machine.Flag("connected") != true) return;
             checkingLease = true;
             try { await backend.CallAsync("heartbeat"); }
-            catch (Exception error) when (!exiting) { Report(error.Message, true); }
+            catch (Exception error) when (!exiting) { Report($"{DateTime.Now:HH:mm:ss} · {error.Message}", true); }
             catch (Exception) when (exiting) { }
             finally { checkingLease = false; }
         };
