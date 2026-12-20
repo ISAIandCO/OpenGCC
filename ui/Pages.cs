@@ -351,8 +351,11 @@ internal sealed partial class MainWindow
     private string FanReadings()
     {
         string rpm = T(" RPM", " об/мин");
+        string warning = telemetry.Number("rpm2") == 0 && telemetry.Number("duty2") is > 0
+            ? T(" · Rotation unconfirmed. Check fan 2.", " · Вращение не подтверждено. Проверьте вентилятор 2.")
+            : "";
         return $"{T("Fan 1", "Вентилятор 1")} · {Reading(telemetry, "rpm1", rpm)}   {Reading(telemetry, "duty1", "%")}\n" +
-            $"{T("Fan 2", "Вентилятор 2")} · {Reading(telemetry, "rpm2", rpm)}   {Reading(telemetry, "duty2", "%")}";
+            $"{T("Fan 2", "Вентилятор 2")} · {Reading(telemetry, "rpm2", rpm)}   {Reading(telemetry, "duty2", "%")}{warning}";
     }
 
     private void BuildLighting()

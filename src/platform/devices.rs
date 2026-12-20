@@ -124,6 +124,12 @@ fn set_brightness(request: impl FnOnce(u8) -> u8) -> Result<u8> {
 }
 
 struct WinRt;
+// windows-rs caches the agile Radio factory across requests. Tearing down
+// the last MTA between reads can leave GetRadiosAsync with a stale vtable.
+thread_local! {
+    static DEVICE_RUNTIME: windows::core::Result<WinRt> = WinRt::initialize();
+}
+
 impl WinRt {
     fn initialize() -> windows::core::Result<Self> {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
@@ -222,7 +228,13 @@ pub fn controls(action: DeviceAction) -> Result<Devices> {
         });
     }
 
-    let winrt = WinRt::initialize();
+    let winrt = DEVICE_RUNTIME.with(|runtime| runtime.as_ref().map(|_| ()).map_err(Clone::clone));
+    if matches!(
+        action,
+        DeviceAction::Wifi(_) | DeviceAction::ToggleWifi | DeviceAction::Bluetooth(_)
+    ) {
+        winrt.as_ref().map_err(Clone::clone)?;
+    }
     match action {
         DeviceAction::Brightness(_) | DeviceAction::BrightnessStep(_) | DeviceAction::Read => {}
         DeviceAction::Volume(percent) => unsafe {
@@ -251,7 +263,7 @@ pub fn controls(action: DeviceAction) -> Result<Devices> {
             .map(|v| (v * 100.0).round() as u8);
         devices.muted = unsafe { endpoint.GetMute() }.ok().map(|v| v.as_bool());
     }
-    if let Ok(_winrt) = winrt
+    if winrt.is_ok()
         && let Ok((wifi, bluetooth)) = radio_states()
     {
         devices.wifi = wifi;
@@ -468,6 +480,16 @@ pub fn disks() -> Result<Vec<Disk>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "reads the desktop audio and radio state repeatedly without changing it"]
+    fn repeated_general_page_reads() {
+        for _ in 0..50 {
+            let devices = controls(DeviceAction::Read).unwrap();
+            assert!(devices.wifi.is_some() || devices.bluetooth.is_some());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 
     #[test]
     #[ignore = "changes the default audio volume by one percentage point and restores it"]

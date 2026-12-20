@@ -489,6 +489,21 @@ fn curve_heat(t: &Telemetry) -> bool {
     t.cpu.is_some_and(|v| v >= 90) || t.gpu.is_some_and(|v| v >= 85)
 }
 
+// On FB0F RPM2 can read zero even with the GPU fan driven. Keep this
+// exception local to fan control. Never infer RPM or grant a power increase.
+fn unconfirmed_second_fan(t: &Telemetry) -> bool {
+    matches!(
+        (t.rpm1, t.rpm2, t.duty2),
+        (Some(1..=10000), Some(0), Some(1..=100))
+    )
+}
+
+fn maximum_feedback(t: &Telemetry) -> bool {
+    t.duty1 == Some(100)
+        && t.duty2 == Some(100)
+        && (both_running(t.rpm1, t.rpm2) == Some(true) || unconfirmed_second_fan(t))
+}
+
 fn sensor_fault(t: &Telemetry) -> Option<&'static str> {
     match (t.cpu, t.gpu, t.rpm1, t.rpm2) {
         (None | Some(0), _, _, _) => Some("CPU sensor unavailable / Нет температуры CPU"),
@@ -496,7 +511,9 @@ fn sensor_fault(t: &Telemetry) -> Option<&'static str> {
         (_, _, None | Some(10001..), _) => Some("RPM 1 unavailable / Нет данных тахометра 1"),
         (_, _, _, None | Some(10001..)) => Some("RPM 2 unavailable / Нет данных тахометра 2"),
         (Some(65..), _, Some(0), _) => Some("Fan 1 stopped / Вентилятор 1 не вращается"),
-        (_, Some(65..), _, Some(0)) => Some("Fan 2 stopped / Вентилятор 2 не вращается"),
+        (_, Some(65..), _, Some(0)) if !unconfirmed_second_fan(t) => {
+            Some("Fan 2 rotation unconfirmed / Вращение вентилятора 2 не подтверждено")
+        }
         _ => None,
     }
 }
@@ -534,9 +551,9 @@ fn curve_action(t: &Telemetry, forced: bool) -> std::result::Result<CurveAction,
         return Err(reason);
     }
     if forced {
-        if !full || both_running(t.rpm1, t.rpm2) != Some(true) {
+        if !maximum_feedback(t) {
             return Err(
-                "Full fan duty not confirmed / Не подтверждены 100% ШИМ и вращение обоих вентиляторов",
+                "Insufficient fan feedback at full duty / Недостаточно данных при максимальном ШИМ",
             );
         }
         // Five-degree hysteresis on both independent channels.
@@ -1078,10 +1095,7 @@ impl Firmware {
             if sample.mode != Some(Mode::Maximum) || sample.cpu.is_none() || sample.gpu.is_none() {
                 return Err(io::Error::other("Maximum lost mode or temperature feedback").into());
             }
-            if sample.duty1 == Some(100)
-                && sample.duty2 == Some(100)
-                && both_running(sample.rpm1, sample.rpm2) == Some(true)
-            {
+            if maximum_feedback(&sample) {
                 consecutive += 1;
                 if consecutive >= 2 {
                     break;
@@ -1091,10 +1105,9 @@ impl Firmware {
             }
         }
         if consecutive < 2 {
-            return Err(io::Error::other(
-                "Maximum flag set, but both fans did not confirm rotation",
-            )
-            .into());
+            return Err(
+                io::Error::other("Maximum flag set, but fan feedback was insufficient").into(),
+            );
         }
         Ok(())
     }
@@ -1321,7 +1334,7 @@ impl Firmware {
 
     fn guard_sample(&self, include_duty: bool) -> Telemetry {
         let mut t = self.cooling_sample();
-        if include_duty || curve_heat(&t) {
+        if include_duty || curve_heat(&t) || (t.rpm2 == Some(0) && matches!(t.gpu, Some(65..))) {
             t.duty1 = self.duty("GetCPUFanDuty");
             t.duty2 = self.duty("GetGPUFanDuty");
         }
@@ -2382,6 +2395,47 @@ mod tests {
     }
 
     #[test]
+    fn zero_rpm2_with_drive_keeps_curve_but_never_confirms_spinup() {
+        let mut t = Telemetry {
+            cpu: Some(81),
+            gpu: Some(74),
+            rpm1: Some(5734),
+            rpm2: Some(0),
+            duty1: Some(60),
+            duty2: Some(60),
+            ..healthy_curve()
+        };
+        assert!(curve_feedback(&t));
+        assert_eq!(curve_action(&t, false), Ok(CurveAction::Hold));
+        assert_eq!(both_running(t.rpm1, t.rpm2), Some(false));
+        for duty in [None, Some(0), Some(101)] {
+            t.duty2 = duty;
+            assert!(!curve_feedback(&t));
+            assert!(curve_action(&t, false).is_err());
+        }
+        t.duty2 = Some(60);
+        for rpm in [None, Some(0), Some(10001)] {
+            t.rpm1 = rpm;
+            assert!(!curve_feedback(&t));
+            assert!(curve_action(&t, false).is_err());
+        }
+        t.rpm1 = Some(5734);
+        t.rpm2 = None;
+        assert!(!curve_feedback(&t));
+        t.rpm2 = Some(0);
+        t.gpu = Some(85);
+        assert!(!curve_feedback(&t));
+        assert_eq!(curve_action(&t, false), Ok(CurveAction::Force));
+        t.duty1 = Some(100);
+        t.duty2 = Some(100);
+        assert_eq!(curve_action(&t, false), Ok(CurveAction::Hold));
+        t.mode = Some(Mode::Maximum);
+        assert!(maximum_feedback(&t));
+        assert_eq!(curve_action(&t, true), Ok(CurveAction::Hold));
+        assert_eq!(both_running(t.rpm1, t.rpm2), Some(false));
+    }
+
+    #[test]
     fn healthy_curve_and_cool_fan_stop_need_one_poll() {
         let mut calls = 0;
         monitor_curve(false, |delay| {
@@ -2564,7 +2618,10 @@ mod tests {
         assert!(curve_action(&t, true).is_err());
         t.gpu = Some(45);
         t.rpm2 = Some(0);
+        assert_eq!(curve_action(&t, true), Ok(CurveAction::Release));
+        t.rpm1 = Some(0);
         assert!(curve_action(&t, true).is_err());
+        t.rpm1 = Some(2100);
         t.rpm2 = Some(3100);
         t.duty1 = Some(99);
         assert!(curve_action(&t, true).is_err());
